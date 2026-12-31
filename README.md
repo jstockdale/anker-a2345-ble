@@ -15,7 +15,8 @@ Provides affordable, deterministic, per-port hardware USB-C power cycling (**`C1
 - **Persistent BLE daemon (`a2345d`) + live telemetry webpage:** Holds a single auto-reconnecting BLE session with a stall-detecting watchdog, serves a zero-dependency dark-mode dashboard at `http://127.0.0.1:8234/` with 30-minute rolling power charts & sparklines, and reduces CLI command latency from ~2–3 s to **~60 ms**.
 - **True port switch-state decoding (`ca00` + `4303`):** Separates `ca00` (`0a00` config) from `4303` live 1 Hz telemetry so the CLI, API, and webpage cleanly distinguish **`OUTPUT`**, **`IDLE`** (enabled, unplugged), **`DISABLED`** (switched off in firmware), and **`CYCLING`**.
 - **Flexible port naming & safety lockouts:** Leave ports as bare `C1`–`C4` / `A1` / `A2`, or assign/clear friendly device names anytime—live via CLI (`./a2345 label c3 "iPhone"` / `--clear`) or inline in the Web UI—and lock critical ports (`protected=true`) so neither agents nor humans accidentally cut power to them.
-- **Continuous terminal monitoring (`./a2345 watch`):** Watch live 1 Hz hub telemetry in your terminal (full-screen redraw, scrolling `--plain`, or `--jsonl` + `--log file.jsonl`)—works via daemon SSE or standalone direct BLE.
+- **Continuous terminal monitoring (`./a2345 telemetry` / `./a2345 watch`):** Stream live 1 Hz hub telemetry in your terminal (full-screen redraw, scrolling `--plain` with UTC ms timestamps & frame age, or `--jsonl` + `--log file.jsonl`)—works via daemon SSE or standalone direct BLE.
+- **Hardened unattended power cycling:** `cycle` traps `SIGINT`/`SIGTERM`, wraps the OFF window in `try/finally` with automatic BLE reconnect retries to restore ON, logs all 6 ports (`C1`–`C4`, `A1`, `A2`) with UTC millisecond timestamps and stale-frame detection, verifies `OUTPUT` recovery + unchanged neighbor ports before exiting `0`, and supports `--json`.
 - **Local integrations included:** HTTP + JSON + SSE API, optional bearer token auth, Unix domain socket support, optional local **MQTT bridge** (e.g., Mosquitto), Prometheus `/metrics`, and `systemd` unit files.
 
 > **Important hardware prerequisite:** The `A2345` stops advertising BLE while bound to Wi-Fi / the Anker mobile app. To use local offline BLE control, the charger must be unbound from the Anker app / Wi-Fi (remove it in the app, or factory-reset via the dial).
@@ -70,6 +71,15 @@ python3 -m venv .venv
 
 # Optional: install aiomqtt only if you enable the local [mqtt] bridge
 # ./.venv/bin/pip install aiomqtt
+```
+
+### Security & File Permissions
+Because this code controls physical USB power, keep the checkout directory, scripts, and `.venv` non-writable by other local users (`755` / `go-w`), and keep credentials/state restricted to the owning user (`600`):
+
+```bash
+chmod 755 .
+chmod -R go-w .
+chmod 600 .client_token state.json 2>/dev/null || true
 ```
 
 ---
@@ -137,14 +147,16 @@ systemctl --user status a2345d
 ./a2345 status
 ./a2345 status --json
 
-# Continuous live telemetry monitor (Ctrl+C to stop)
-./a2345 watch                          # full-screen live updating table
-./a2345 watch --plain                  # scrolling 1-line timestamped log
-./a2345 watch --jsonl --log power.jsonl # stream JSONL & save to disk
-./a2345 watch --duration 60            # monitor for 60 seconds and exit
+# Continuous live telemetry monitor (Ctrl+C to stop; `watch` is an identical alias)
+./a2345 telemetry                          # full-screen live updating table
+./a2345 telemetry --plain                  # scrolling 1-line UTC ms log (all 6 ports + frame age)
+./a2345 telemetry --jsonl --log power.jsonl # stream JSONL & save to disk
+./a2345 telemetry --duration 60            # monitor for 60 seconds and exit
 
 # Hardware power-cycling & switching (accepts port ID OR device label!)
-./a2345 cycle c3 7                     # turn C3 off for 7s, then back on
+./a2345 cycle c3 7                         # turn C3 off for 7s (default 3s), settle 3s, verify OUTPUT
+./a2345 cycle c3 10 --settle 5 --json      # emit full JSON cycle report with per-second samples
+./a2345 cycle c4 3 --allow-idle            # allow IDLE after settle when testing an unplugged port
 ./a2345 off c3
 ./a2345 on c3
 
@@ -195,10 +207,18 @@ systemctl --user status a2345d
 
 - **Sandbox / D-Bus requirement:** Talking to BlueZ directly (`a2345d` or `./a2345 --direct`) requires host system D-Bus / `AF_BLUETOOTH` access. When `a2345d` is running as a host service, agents only need local HTTP access to `127.0.0.1:8234` (or the Unix socket).
 - **Always check `./a2345 status` first** to confirm which port powers your target DUT before cutting power, and use `./a2345 protect <port> on` for any critical infrastructure port.
+- **Restore-ON safety during `cycle`:**
+  - Direct-BLE `cycle` traps `SIGINT`/`SIGTERM` and wraps the OFF window in `try/finally` with up to 3 automatic BLE reconnect attempts so a link drop or termination signal will not leave a port stuck OFF.
+  - `a2345d` additionally persists `pending_cycles` to `state.json`, retries ON up to 20 times on transient BLE drops, restores ON immediately on daemon shutdown, and recovers any overdue cycle on restart.
+  - *Hardware timer note:* The `A2345` firmware `0x0209` port timer (`./a2345 timer`) is an **auto-OFF** countdown timer, not a relative auto-ON timer, so software `try/finally` + `a2345d` persistence is the authoritative ON backstop.
+- **Strict verification, stale detection & machine-readable logs:**
+  - `cycle` defaults to `3.0s` OFF and `3.0s` settle (see `./a2345 cycle --help`). Every 1 Hz sample prints absolute UTC with milliseconds (`YYYY-MM-DDTHH:MM:SS.mmmZ`), all 6 ports (`C1`–`C4`, `A1`, `A2`), frame age (`age=...s`), `[STALE ...]` tags beyond `--stale-after` (default `2.0s`), and `[ALERT NEIGHBOR: ...]` if any non-target port changes state.
+  - Stdout/stderr are line-buffered and flushed on every print so piped logs stay synchronized with DUT logs.
+  - After `--settle`, `cycle` exits **`0`** only if the target port is `OUTPUT` (or `IDLE` with `--allow-idle`), no neighbor port changed state, and final telemetry is fresh; otherwise it exits **`1`** (use `--no-verify` to skip verification, or `--json` for full structured samples).
 - **Observed hardware timing:**
   - Via `a2345d`: `status` < 10 ms, port switch ~60 ms
   - Direct BLE: scan + connect + ECDH/AES-GCM handshake ~1.5–3.0 s
-  - `OFF` → `0.000 V` (`DISABLED`): ~1.0 s · `ON` → USB-PD load recovery: ~2.0–4.0 s
+  - `OFF` → `0.000 V` (`DISABLED`): ~1.0–2.0 s · `ON` → 5 V (~2 s) → 20 V PD contract (~3–4 s)
 
 ---
 
@@ -214,7 +234,7 @@ systemctl --user status a2345d
 
 | File | Description |
 |---|---|
-| `a2345` / `a2345_ctl.py` | CLI thin-client (`status`, `watch`, `on`, `off`, `cycle`, `label`, `protect`, `timer`, `events`) with direct BLE fallback |
+| `a2345` / `a2345_ctl.py` | CLI thin-client (`status`, `telemetry`/`watch`, `on`, `off`, `cycle`, `label`, `protect`, `timer`, `events`) with direct BLE fallback |
 | `a2345d` / `a2345d.py` | Persistent BLE daemon, stall watchdog, HTTP/SSE/Prometheus server, crash-safe cycle manager |
 | `web_ui.html` | Zero-dependency, air-gapped live telemetry & port control dashboard |
 | `a2345_device.py` | `A2345Charger` dual `4303` + `ca00` decoder |

@@ -16,7 +16,16 @@ from a2345_config import (
     UnitConfig,
     is_loopback_host,
 )
+from a2345_ctl import (
+    _restore_port_on_with_retry,
+    build_parser,
+    detect_neighbor_changes,
+    format_cycle_tick_line,
+    is_snapshot_stale,
+    verify_cycle_outcome,
+)
 from a2345_device import (
+    ALL_PORTS,
     is_ca00_config_frame,
     parse_4303_parameters,
     parse_ca00_parameters,
@@ -178,9 +187,190 @@ async def _test_http_api() -> None:
             assert 'a2345_port_power_watts{unit="bench1"' in mtxt
 
 
+def _make_fake_snap(
+    port_states: dict[str, str],
+    *,
+    age_s: float | None = 0.4,
+    total_w: float = 25.0,
+) -> dict:
+    ports = {}
+    for p in ALL_PORTS:
+        st = port_states.get(p, "IDLE")
+        ports[p] = {
+            "port": p,
+            "state": st,
+            "enabled": st != "DISABLED",
+            "voltage_v": 20.0 if st == "OUTPUT" else 0.0,
+            "current_a": 1.0 if st == "OUTPUT" else 0.0,
+            "power_w": 20.0 if st == "OUTPUT" else 0.0,
+        }
+    return {
+        "total_power_w": total_w,
+        "ble": {"telemetry_age_s": age_s},
+        "ports": ports,
+    }
+
+
+def test_cycle_verification_stale_and_neighbor_detection() -> None:
+    # Stale telemetry detection
+    assert is_snapshot_stale(_make_fake_snap({}, age_s=0.5), 2.0) == (False, 0.5)
+    assert is_snapshot_stale(_make_fake_snap({}, age_s=2.5), 2.0) == (True, 2.5)
+    assert is_snapshot_stale(_make_fake_snap({}, age_s=None), 2.0) == (True, None)
+
+    before_states = {p: "IDLE" for p in ALL_PORTS}
+    before_states["C1"] = "OUTPUT"
+    before_states["C2"] = "OUTPUT"
+    before_states["A1"] = "OUTPUT"
+
+    # Target C1 drops during OFF; neighbors stay stable -> no neighbor changes
+    snap_clean = _make_fake_snap({"C1": "DISABLED", "C2": "OUTPUT", "A1": "OUTPUT"}, age_s=0.3)
+    nc_clean = detect_neighbor_changes(before_states, snap_clean, {"C1"}, phase="OFF", utc_ts="2026-12-30T20:00:00.123Z")
+    assert nc_clean == []
+
+    # Neighbor A1 drops to IDLE -> caught immediately and shown on 6-port tick line
+    snap_drop = _make_fake_snap({"C1": "DISABLED", "C2": "OUTPUT", "A1": "IDLE"}, age_s=3.2)
+    nc_drop = detect_neighbor_changes(before_states, snap_drop, {"C1"}, phase="OFF", utc_ts="2026-12-30T20:00:01.456Z")
+    assert len(nc_drop) == 1
+    assert nc_drop[0]["port"] == "A1"
+    assert nc_drop[0]["before"] == "OUTPUT"
+    assert nc_drop[0]["current"] == "IDLE"
+
+    line = format_cycle_tick_line(
+        snap_drop,
+        utc_ts="2026-12-30T20:00:01.456Z",
+        elapsed_s=1.5,
+        phase="OFF",
+        stale_after_s=2.0,
+        tick_neighbor_changes=nc_drop,
+    )
+    assert line.startswith("2026-12-30T20:00:01.456Z [+  1.5s] OFF")
+    for p in ALL_PORTS:
+        assert f"{p}:" in line
+    assert "[STALE 3.2s]" in line
+    assert "[ALERT NEIGHBOR: A1 OUTPUT->IDLE]" in line
+
+    # Verification outcomes
+    snap_ok = _make_fake_snap({"C1": "OUTPUT", "C2": "OUTPUT", "A1": "OUTPUT"}, age_s=0.2)
+    assert verify_cycle_outcome(snap_ok, {"C1"}, [], stale_after_s=2.0, allow_idle=False) == []
+
+    snap_idle = _make_fake_snap({"C4": "IDLE"}, age_s=0.2)
+    errs_idle = verify_cycle_outcome(snap_idle, {"C4"}, [], stale_after_s=2.0, allow_idle=False)
+    assert len(errs_idle) == 1 and "OUTPUT" in errs_idle[0]
+    assert verify_cycle_outcome(snap_idle, {"C4"}, [], stale_after_s=2.0, allow_idle=True) == []
+
+    errs_bad = verify_cycle_outcome(
+        _make_fake_snap({"C1": "DISABLED"}, age_s=5.0),
+        {"C1"},
+        nc_drop,
+        stale_after_s=2.0,
+        allow_idle=False,
+    )
+    assert len(errs_bad) == 3  # stale + not OUTPUT + neighbor changed
+
+
+def test_cli_parser_telemetry_and_cycle_defaults() -> None:
+    parser = build_parser()
+    args_tel = parser.parse_args(["telemetry", "--plain", "--duration", "5"])
+    assert args_tel.command == "telemetry"
+    assert args_tel.plain is True
+    assert args_tel.duration == 5.0
+    assert args_tel.stale_after == 2.0
+
+    args_cyc = parser.parse_args(["cycle", "c1", "--json", "--allow-idle"])
+    assert args_cyc.command == "cycle"
+    assert args_cyc.off_seconds == 3.0
+    assert args_cyc.settle == 3.0
+    assert args_cyc.json is True
+    assert args_cyc.allow_idle is True
+
+
+async def _test_restore_on_with_retry_and_daemon_shutdown_restore() -> None:
+    import a2345_ctl
+
+    class _DroppingCharger:
+        connected = True
+
+        async def set_port(self, ch: str, on: bool) -> None:
+            raise RuntimeError("BLE link lost")
+
+        async def disconnect(self) -> None:
+            self.connected = False
+
+    from a2345_device import ChargerConfigState, PortMetrics
+
+    class _RecoveredCharger:
+        connected = True
+        negotiated = True
+        has_telemetry = True
+        total_power_w = 0.0
+        last_telemetry_mono = 0.0
+        telemetry_frames = 1
+        config_frames = 1
+        last_telemetry_utc = None
+        config_state = ChargerConfigState()
+        ports = {p: PortMetrics(port=p) for p in ALL_PORTS}
+        calls: list[tuple[str, bool]] = []
+
+        def port_enabled(self, port: str) -> bool:
+            return True
+
+        def port_timer_info(self, port: str) -> dict:
+            return {"active": False, "duration_s": 0, "remaining_s": 0}
+
+        async def set_port(self, ch: str, on: bool) -> None:
+            self.calls.append((ch, on))
+
+        async def request_config(self) -> None:
+            pass
+
+        async def disconnect(self) -> None:
+            self.connected = False
+
+    recovered = _RecoveredCharger()
+    orig_connect = a2345_ctl._connect_direct
+
+    async def _fake_connect(*args, **kwargs):
+        return recovered, -55, "A2345_TEST"
+
+    a2345_ctl._connect_direct = _fake_connect  # type: ignore[assignment]
+    try:
+        ch_out, ok = await _restore_port_on_with_retry(
+            _DroppingCharger(),  # type: ignore[arg-type]
+            "C1",
+            mac="AA:BB:CC:DD:EE:FF",
+            token="deadbeef",
+            scan_timeout=1.0,
+            telemetry_wait=1.0,
+            adapter=None,
+        )
+        assert ok is True
+        assert ch_out is recovered
+        assert recovered.calls == [("C1", True)]
+    finally:
+        a2345_ctl._connect_direct = orig_connect
+
+    # Verify daemon ChargerController.stop() restores ON immediately if stopped mid-cycle
+    with tempfile.TemporaryDirectory() as td:
+        state = RuntimeStateStore(Path(td) / "state.json")
+        unit = UnitConfig(id="bench1", name="Bench A2345", mac="AA:BB:CC:DD:EE:FF")
+        ctrl = ChargerController(unit, state)
+        fake = _RecoveredCharger()
+        fake.calls = []
+        ctrl._charger = fake  # type: ignore[assignment]
+        await ctrl.start_cycle("C1", off_seconds=30.0, wait=False, source="test")
+        assert fake.calls == [("C1", False)]
+        assert "C1" in ctrl.active_cycles
+        await ctrl.stop()
+        assert fake.calls == [("C1", False), ("C1", True)]
+        assert state.get_pending_cycles("bench1") == {}
+
+
 if __name__ == "__main__":
     test_real_ca00_decode()
     test_4303_decode_not_confused_with_ca00()
     test_state_store_labels_protection_and_cycles()
+    test_cycle_verification_stale_and_neighbor_detection()
+    test_cli_parser_telemetry_and_cycle_defaults()
     asyncio.run(_test_http_api())
-    print("ALL V0.2 DAEMON & PROTOCOL TESTS PASSED")
+    asyncio.run(_test_restore_on_with_retry_and_daemon_shutdown_restore())
+    print("ALL V0.2.1 DAEMON, CLI SAFETY & PROTOCOL TESTS PASSED")

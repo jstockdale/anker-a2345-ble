@@ -116,8 +116,23 @@ class ChargerController:
     async def stop(self) -> None:
         self._stop.set()
         self._reconnect_now.set()
-        for cyc in list(self.active_cycles.values()):
-            cyc.task.cancel()
+        # Emergency restore any ports currently held OFF by an active power cycle
+        if self.active_cycles:
+            for ch, cyc in list(self.active_cycles.items()):
+                cyc.task.cancel()
+                try:
+                    await cyc.task
+                except asyncio.CancelledError:
+                    pass
+                if self._charger is not None and self._charger.connected:
+                    try:
+                        _LOGGER.warning("[%s] Shutdown during active cycle on %s; restoring ON", self.unit.id, ch)
+                        async with self._ble_lock:
+                            await self._charger.set_port(ch, True)
+                        self.state.clear_pending_cycle(self.unit.id, ch)
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.error("[%s] Failed emergency ON for %s on shutdown: %s", self.unit.id, ch, exc)
+            self.active_cycles.clear()
         for t in (self._sampler_task, self._worker_task):
             if t is not None:
                 t.cancel()
@@ -503,26 +518,36 @@ class ChargerController:
         )
 
         async def _finish_cycle() -> None:
+            restored = False
             try:
                 await asyncio.sleep(off_seconds)
-                await self.set_port(channel, True, force=True, source=source)
-                self.record_event(
-                    "cycle_complete",
-                    f"Completed power cycle on {channel} (restored ON)",
-                    source=source,
-                    port=channel,
-                )
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001
-                self.record_event(
-                    "cycle_error",
-                    f"Error restoring {channel} ON after cycle: {exc}",
-                    source=source,
-                    port=channel,
-                )
             finally:
-                self.state.clear_pending_cycle(self.unit.id, channel)
+                # Retry restoring ON even if BLE transiently dropped during the off window
+                for attempt in range(1, 21):
+                    if self._stop.is_set():
+                        break
+                    try:
+                        await self.set_port(channel, True, force=True, source=source)
+                        restored = True
+                        self.record_event(
+                            "cycle_complete",
+                            f"Completed power cycle on {channel} (restored ON)",
+                            source=source,
+                            port=channel,
+                        )
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        self.record_event(
+                            "cycle_restore_retry",
+                            f"Restore ON attempt {attempt} for {channel} failed ({exc}); retrying in 2s",
+                            source=source,
+                            port=channel,
+                        )
+                        await asyncio.sleep(2.0)
+                if restored:
+                    self.state.clear_pending_cycle(self.unit.id, channel)
                 self.active_cycles.pop(channel, None)
                 self._broadcast("status", self.snapshot())
 
