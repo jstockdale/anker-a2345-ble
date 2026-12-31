@@ -39,10 +39,12 @@ from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 
 from a2345_config import (
+    DEFAULT_API_TOKEN_PATH,
     DEFAULT_MAC_PATH,
     DEFAULT_STATE_PATH,
     DEFAULT_TOKEN_PATH,
     RuntimeStateStore,
+    load_api_token_if_present,
     load_config,
     load_or_create_token,
 )
@@ -88,7 +90,8 @@ def _daemon_session(daemon_url: str, unix_socket: str | None) -> tuple[aiohttp.C
     return aiohttp.ClientSession(), daemon_url.rstrip("/")
 
 
-async def _try_daemon_reachable(daemon_url: str, unix_socket: str | None, token: str) -> bool:
+async def _probe_daemon(daemon_url: str, unix_socket: str | None, token: str) -> str:
+    """Return 'ok' if daemon reachable & authorized, 'unauthorized' if 401/rejected, else 'unreachable'."""
     try:
         sess, base = _daemon_session(daemon_url, unix_socket)
         async with sess:
@@ -97,9 +100,16 @@ async def _try_daemon_reachable(daemon_url: str, unix_socket: str | None, token:
                 headers=_auth_headers(token),
                 timeout=aiohttp.ClientTimeout(total=1.2),
             ) as resp:
-                return resp.status in (200, 401)
+                if resp.status == 401:
+                    return "unauthorized"
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, dict) and data.get("auth_required") and not data.get("authenticated"):
+                        return "unauthorized"
+                    return "ok"
+                return "unreachable"
     except Exception:  # noqa: BLE001
-        return False
+        return "unreachable"
 
 
 def is_snapshot_stale(snap: dict[str, Any], stale_after_s: float) -> tuple[bool, float | None]:
@@ -123,23 +133,34 @@ def detect_neighbor_changes(
     *,
     phase: str,
     utc_ts: str,
+    before_enabled: dict[str, bool | None] | None = None,
 ) -> list[dict[str, Any]]:
     changes: list[dict[str, Any]] = []
     for port in ALL_PORTS:
         if port in target_ports:
             continue
-        cur = snap["ports"][port]["state"]
+        pinfo = snap["ports"][port]
+        cur = pinfo["state"]
         prev = before_states[port]
-        if cur != prev:
+        cur_en = pinfo.get("enabled")
+        prev_en = before_enabled.get(port) if before_enabled is not None else None
+        switch_changed = (prev_en is not None and cur_en is not None and cur_en != prev_en)
+        if cur != prev or switch_changed:
+            # Only DISABLED/CYCLING or an actual switch-state change fails cycle verification;
+            # natural OUTPUT <-> IDLE load transitions (e.g. a phone finishing charging) are informational notes.
+            severity = "critical" if (cur in ("DISABLED", "CYCLING") or switch_changed) else "note"
             changes.append(
                 {
                     "utc": utc_ts,
                     "phase": phase,
                     "port": port,
+                    "severity": severity,
                     "before": prev,
                     "current": cur,
-                    "voltage_v": snap["ports"][port]["voltage_v"],
-                    "power_w": snap["ports"][port]["power_w"],
+                    "before_enabled": prev_en,
+                    "current_enabled": cur_en,
+                    "voltage_v": pinfo["voltage_v"],
+                    "power_w": pinfo["power_w"],
                 }
             )
     return changes
@@ -160,12 +181,17 @@ def format_cycle_tick_line(
         f"{p}:{snap['ports'][p]['state'][:3]} {snap['ports'][p]['voltage_v']:5.2f}V/{snap['ports'][p]['power_w']:5.2f}W"
         for p in ALL_PORTS
     )
-    alert = ""
-    if tick_neighbor_changes:
-        desc = ", ".join(f"{c['port']} {c['before']}->{c['current']}" for c in tick_neighbor_changes)
-        alert = f"  [ALERT NEIGHBOR: {desc}]"
+    tags = ""
+    crits = [c for c in tick_neighbor_changes if c.get("severity", "critical") == "critical"]
+    notes = [c for c in tick_neighbor_changes if c.get("severity") == "note"]
+    if crits:
+        desc = ", ".join(f"{c['port']} {c['before']}->{c['current']}" for c in crits)
+        tags += f"  [ALERT NEIGHBOR: {desc}]"
+    if notes:
+        desc = ", ".join(f"{c['port']} {c['before']}->{c['current']}" for c in notes)
+        tags += f"  [NOTE NEIGHBOR: {desc}]"
     stale_tag = f" [{age_str}]" if stale else f" ({age_str})"
-    return f"{utc_ts} [+{elapsed_s:5.1f}s] {phase:<7} | {ports_str} | Tot={snap['total_power_w']:5.2f}W{stale_tag}{alert}"
+    return f"{utc_ts} [+{elapsed_s:5.1f}s] {phase:<7} | {ports_str} | Tot={snap['total_power_w']:5.2f}W{stale_tag}{tags}"
 
 
 def verify_cycle_outcome(
@@ -198,9 +224,10 @@ def verify_cycle_outcome(
                 "(pass --allow-idle if testing an unplugged port)"
             )
 
-    if all_neighbor_changes:
-        seen = sorted({f"{c['port']} ({c['before']}->{c['current']})" for c in all_neighbor_changes})
-        errors.append(f"Non-target port state changed during cycle: {', '.join(seen)}")
+    critical_neighbors = [c for c in all_neighbor_changes if c.get("severity", "critical") == "critical"]
+    if critical_neighbors:
+        seen = sorted({f"{c['port']} ({c['before']}->{c['current']})" for c in critical_neighbors})
+        errors.append(f"Non-target port switch/disabled state changed during cycle: {', '.join(seen)}")
 
     return errors
 
@@ -338,10 +365,11 @@ async def run_via_daemon(args: argparse.Namespace, token: str) -> int:
     stale_after = float(getattr(args, "stale_after", DEFAULT_STALE_AFTER_S))
 
     async def req(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+        payload = body if body is not None else ({} if method.upper() in ("POST", "PATCH", "PUT") else None)
         async with sess.request(
             method,
             f"{base}{path}",
-            json=body,
+            json=payload,
             headers=headers,
             timeout=aiohttp.ClientTimeout(total=timeout),
         ) as resp:
@@ -420,6 +448,7 @@ async def run_via_daemon(args: argparse.Namespace, token: str) -> int:
             channel = PORT_TO_SWITCH_CHANNEL.get(matched_port, matched_port)
             target_ports = target_ports_for_channel(channel)
             before_states = {p: before["ports"][p]["state"] for p in ALL_PORTS}
+            before_enabled = {p: before["ports"][p].get("enabled") for p in ALL_PORTS}
 
             if not args.json:
                 print(format_snapshot_table(before, title="Before Cycle", stale_after_s=stale_after), flush=True)
@@ -473,7 +502,14 @@ async def run_via_daemon(args: argparse.Namespace, token: str) -> int:
                 utc_ts = utc_now_iso()
                 snap = await req("GET", f"{pfx}/status")
                 phase = "OFF" if dt < off_secs else "ON"
-                nc = detect_neighbor_changes(before_states, snap, target_ports, phase=phase, utc_ts=utc_ts)
+                nc = detect_neighbor_changes(
+                    before_states,
+                    snap,
+                    target_ports,
+                    phase=phase,
+                    utc_ts=utc_ts,
+                    before_enabled=before_enabled,
+                )
                 all_neighbor_changes.extend(nc)
                 samples.append(_compact_sample(snap, utc_ts=utc_ts, elapsed_s=dt, phase=phase, stale_after_s=stale_after, neighbor_changes=nc))
                 if not args.json:
@@ -516,6 +552,8 @@ async def run_via_daemon(args: argparse.Namespace, token: str) -> int:
             verified = len(errors) == 0
 
             if args.json:
+                crit_changes = [c for c in all_neighbor_changes if c.get("severity", "critical") == "critical"]
+                note_changes = [c for c in all_neighbor_changes if c.get("severity") == "note"]
                 report = {
                     "utc_start": utc_start,
                     "utc_end": utc_now_iso(),
@@ -526,7 +564,8 @@ async def run_via_daemon(args: argparse.Namespace, token: str) -> int:
                     "aborted": False,
                     "verified": verified,
                     "errors": errors,
-                    "neighbor_changes": all_neighbor_changes,
+                    "neighbor_changes": crit_changes,
+                    "neighbor_notes": note_changes,
                     "before": before,
                     "samples": samples,
                     "after": after,
@@ -544,8 +583,7 @@ async def run_via_daemon(args: argparse.Namespace, token: str) -> int:
             log_path = Path(args.log) if args.log else None
             t_start = time.monotonic()
             last_draw = 0.0
-            q_tok = f"?token={token}" if token else ""
-            url = f"{base}{pfx}/stream{q_tok}"
+            url = f"{base}{pfx}/stream"
             async with sess.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=None)) as resp:
                 if resp.status >= 400:
                     raise RuntimeError(f"SSE stream failed: HTTP {resp.status}")
@@ -906,6 +944,7 @@ async def run_direct_ble(args: argparse.Namespace) -> int:
             utc_start = utc_now_iso()
             before = _build_direct_snapshot(charger, rssi, ble_name, state_store, unit_id, stale_after_s=stale_after)
             before_states = {p: before["ports"][p]["state"] for p in ALL_PORTS}
+            before_enabled = {p: before["ports"][p].get("enabled") for p in ALL_PORTS}
             samples: list[dict[str, Any]] = []
             all_neighbor_changes: list[dict[str, Any]] = []
 
@@ -955,7 +994,14 @@ async def run_direct_ble(args: argparse.Namespace) -> int:
                     dt = time.monotonic() - t0
                     utc_ts = utc_now_iso()
                     snap = _build_direct_snapshot(charger, rssi, ble_name, state_store, unit_id, stale_after_s=stale_after)
-                    nc = detect_neighbor_changes(before_states, snap, target_ports, phase="OFF", utc_ts=utc_ts)
+                    nc = detect_neighbor_changes(
+                        before_states,
+                        snap,
+                        target_ports,
+                        phase="OFF",
+                        utc_ts=utc_ts,
+                        before_enabled=before_enabled,
+                    )
                     all_neighbor_changes.extend(nc)
                     samples.append(_compact_sample(snap, utc_ts=utc_ts, elapsed_s=dt, phase="OFF", stale_after_s=stale_after, neighbor_changes=nc))
                     if not args.json:
@@ -1037,7 +1083,14 @@ async def run_direct_ble(args: argparse.Namespace) -> int:
                 dt = time.monotonic() - t0
                 utc_ts = utc_now_iso()
                 snap = _build_direct_snapshot(charger, rssi, ble_name, state_store, unit_id, stale_after_s=stale_after)
-                nc = detect_neighbor_changes(before_states, snap, target_ports, phase="ON", utc_ts=utc_ts)
+                nc = detect_neighbor_changes(
+                    before_states,
+                    snap,
+                    target_ports,
+                    phase="ON",
+                    utc_ts=utc_ts,
+                    before_enabled=before_enabled,
+                )
                 all_neighbor_changes.extend(nc)
                 samples.append(_compact_sample(snap, utc_ts=utc_ts, elapsed_s=dt, phase="ON", stale_after_s=stale_after, neighbor_changes=nc))
                 if not args.json:
@@ -1098,6 +1151,8 @@ async def run_direct_ble(args: argparse.Namespace) -> int:
             verified = len(errors) == 0
 
             if args.json:
+                crit_changes = [c for c in all_neighbor_changes if c.get("severity", "critical") == "critical"]
+                note_changes = [c for c in all_neighbor_changes if c.get("severity") == "note"]
                 print(
                     json.dumps(
                         {
@@ -1110,7 +1165,8 @@ async def run_direct_ble(args: argparse.Namespace) -> int:
                             "restored_on": restored_on,
                             "verified": verified,
                             "errors": errors,
-                            "neighbor_changes": all_neighbor_changes,
+                            "neighbor_changes": crit_changes,
+                            "neighbor_notes": note_changes,
                             "before": before,
                             "samples": samples,
                             "after": after,
@@ -1223,9 +1279,19 @@ async def _dispatch(args: argparse.Namespace) -> int:
     if not token:
         cfg = load_config()
         token = cfg.server.auth_token
+    if not token:
+        token = load_api_token_if_present(DEFAULT_API_TOKEN_PATH)
     if not args.direct and not args.mac:
-        if await _try_daemon_reachable(args.daemon, args.unix_socket, token):
+        probe = await _probe_daemon(args.daemon, args.unix_socket, token)
+        if probe == "ok":
             return await run_via_daemon(args, token)
+        if probe == "unauthorized":
+            target = args.unix_socket or args.daemon
+            raise RuntimeError(
+                f"Daemon at {target} rejected authentication (HTTP 401). "
+                f"Check {DEFAULT_API_TOKEN_PATH}, config.toml server.auth_token, or --auth-token / A2345_AUTH_TOKEN "
+                "(not falling back to direct BLE while a2345d holds the link)."
+            )
     return await run_direct_ble(args)
 
 

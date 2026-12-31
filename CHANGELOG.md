@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.2.2 (2026-12-30)
+
+Security hardening (localhost CSRF defense + default bearer auth), pending-cycle recovery fix, per-channel cycle locking, `b1` charging mode fix, and smarter neighbor verification (addressing full `v0.2.1` code review).
+
+### Security & Auth
+- **Default bearer auth even on loopback:** `a2345d` now automatically generates and loads a `0600` `.api_token` on first run when `server.auth_token` is unset (opt out on loopback only with `--no-auth`). `./a2345` automatically reads `.api_token` / `config.toml` / `A2345_AUTH_TOKEN`.
+- **CSRF defense on HTTP API:** Rejects requests with a foreign `Origin` (or `Origin: null`) and `Sec-Fetch-Site: cross-site` state changes with `403 Forbidden`, and requires `Content-Type: application/json` on all `POST`/`PATCH`/`PUT` routes (`415 Unsupported Media Type` otherwise), blocking simple-fetch/form browser CSRF even if auth is disabled.
+- **Dropped `?token=` query parameter:** Bearer auth is now header-only (`Authorization: Bearer ...` with constant-time `secrets.compare_digest`). Upgraded `web_ui.html` SSE client from `EventSource` to an authenticated `fetch()` stream reader so tokens never appear in URLs, logs, or browser history.
+- **Atomic `0600` state & token files:** `RuntimeStateStore._save()` (`state.json`) and `load_or_create_token()` (`.client_token`, `.api_token`) now open temp files directly with mode `0600` before atomic rename.
+- **Clear CLI auth errors:** `./a2345` now detects HTTP `401` / auth rejection on a running daemon and fails immediately with an actionable message instead of silently falling back to direct BLE while `a2345d` holds the link.
+
+### Fixed
+- **Pending-cycle recovery no longer forgets stranded ports:** `ChargerController._recover_pending_cycles()` now retries ON up to 20× on transient BLE errors and only clears the pending record from `state.json` after ON succeeds (preserving it for the next reconnect if BLE drops again).
+- **Per-channel cycle lock:** Added per-channel `asyncio.Lock` in `ChargerController.start_cycle()` closing the concurrent double-cycle race condition.
+- **Neighbor check false-alarm fix:** `cycle` now distinguishes actual switch/disabled changes (`DISABLED`, `CYCLING`, or `enabled` flip → `[ALERT NEIGHBOR: ...]`, fails exit `1`) from natural load changes (`OUTPUT <-> IDLE` with switch still enabled → informational `[NOTE NEIGHBOR: ...]`, passes exit `0`).
+- **Accurate `ca00` charging mode decoding (`b1`):** Decodes active charging mode (`usage_mode`: AI Power / Port Priority / Dual-Laptop / Low-Current / Custom) from tag `b1` instead of `b8[1]` (`custom_profile_number`).
+- **Hardened `systemd` unit files & README hero banner:** Added `NoNewPrivileges=yes`, `UMask=0077`, explicit `--host 127.0.0.1 --port 8234`, and `ProtectSystem=strict` (system unit) in `deploy/`, documented `protected=true` as a mistake guard and MQTT broker ACL guidance, and updated `docs/assets/hero.jpg` to depict the real `A2345` alongside live telemetry & per-port toggle graphics.
+
 ## v0.2.1 (2026-12-30)
 
 Field-hardened unattended power cycling, explicit `telemetry` CLI command, stale-frame detection, UTC millisecond logging, and exit-code verification (incorporating real-bench feedback).

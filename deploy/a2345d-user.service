@@ -4,11 +4,14 @@ After=default.target
 
 [Service]
 Type=simple
+# Adjust paths below to match your checkout directory if not ~/anker-a2345-ble
 WorkingDirectory=%h/anker-a2345-ble
-ExecStart=%h/anker-a2345-ble/.venv/bin/python %h/anker-a2345-ble/a2345d.py
+ExecStart=%h/anker-a2345-ble/.venv/bin/python %h/anker-a2345-ble/a2345d.py --host 127.0.0.1 --port 8234
 Restart=always
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+UMask=0077
 
 [Install]
 WantedBy=default.target

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,8 +17,10 @@ from a2345_config import (
     ServerConfig,
     UnitConfig,
     is_loopback_host,
+    load_or_create_token,
 )
 from a2345_ctl import (
+    _probe_daemon,
     _restore_port_on_with_retry,
     build_parser,
     detect_neighbor_changes,
@@ -134,12 +138,20 @@ def test_state_store_labels_protection_and_cycles() -> None:
         store.update_port_meta("u1", "C3", label="")
         assert store.get_port_meta("u1", "C3").label == ""
 
-        # Pending cycle persistence across reload
+        # Pending cycle persistence across reload + strict 0600 permissions
         store.set_pending_cycle("u1", "C2", 1800000000.0)
-        store2 = RuntimeStateStore(Path(td) / "state.json")
+        state_path = Path(td) / "state.json"
+        assert stat.S_IMODE(os.stat(state_path).st_mode) == 0o600
+        tok_path = Path(td) / ".api_token"
+        tok = load_or_create_token(tok_path, nbytes=24)
+        assert len(tok) == 48
+        assert stat.S_IMODE(os.stat(tok_path).st_mode) == 0o600
+
+        store2 = RuntimeStateStore(state_path)
         assert store2.get_pending_cycles("u1") == {"C2": 1800000000.0}
         store2.clear_pending_cycle("u1", "C2")
         assert store2.get_pending_cycles("u1") == {}
+        assert stat.S_IMODE(os.stat(state_path).st_mode) == 0o600
 
         assert is_loopback_host("127.0.0.1") is True
         assert is_loopback_host("::1") is True
@@ -167,6 +179,51 @@ async def _test_http_api() -> None:
             # API blocked without bearer token
             r = await client.get("/api/status")
             assert r.status == 401
+
+            # Query-string ?token= is rejected (must use Authorization: Bearer header)
+            r = await client.get("/api/status?token=secret-tok")
+            assert r.status == 401
+
+            # CSRF defense: foreign Origin rejected with 403
+            r = await client.post(
+                "/api/ports/c1/off",
+                data='{"force":true}',
+                headers={
+                    "Authorization": "Bearer secret-tok",
+                    "Content-Type": "application/json",
+                    "Origin": "https://evil.example",
+                },
+            )
+            assert r.status == 403
+
+            # CSRF defense: Origin: null rejected with 403
+            r = await client.get("/api/status", headers={"Authorization": "Bearer secret-tok", "Origin": "null"})
+            assert r.status == 403
+
+            # CSRF defense: Sec-Fetch-Site: cross-site rejected on POST with 403
+            r = await client.post(
+                "/api/ports/c1/off",
+                data="{}",
+                headers={
+                    "Authorization": "Bearer secret-tok",
+                    "Content-Type": "application/json",
+                    "Sec-Fetch-Site": "cross-site",
+                },
+            )
+            assert r.status == 403
+
+            # CSRF defense: non-JSON Content-Type rejected on POST with 415
+            r = await client.post(
+                "/api/ports/c1/off",
+                data='{"force":true}',
+                headers={"Authorization": "Bearer secret-tok", "Content-Type": "text/plain"},
+            )
+            assert r.status == 415
+
+            # CLI _probe_daemon reports 'unauthorized' on bad token (no silent direct-BLE fallback)
+            base_url = f"http://127.0.0.1:{client.port}"
+            assert await _probe_daemon(base_url, None, "wrong-token") == "unauthorized"
+            assert await _probe_daemon(base_url, None, "secret-tok") == "ok"
 
             hdrs = {"Authorization": "Bearer secret-tok"}
             r = await client.get("/api/status", headers=hdrs)
@@ -227,19 +284,46 @@ def test_cycle_verification_stale_and_neighbor_detection() -> None:
     before_states["C1"] = "OUTPUT"
     before_states["C2"] = "OUTPUT"
     before_states["A1"] = "OUTPUT"
+    before_enabled = {p: True for p in ALL_PORTS}
 
     # Target C1 drops during OFF; neighbors stay stable -> no neighbor changes
     snap_clean = _make_fake_snap({"C1": "DISABLED", "C2": "OUTPUT", "A1": "OUTPUT"}, age_s=0.3)
-    nc_clean = detect_neighbor_changes(before_states, snap_clean, {"C1"}, phase="OFF", utc_ts="2026-12-30T20:00:00.123Z")
+    nc_clean = detect_neighbor_changes(
+        before_states, snap_clean, {"C1"}, phase="OFF", utc_ts="2026-12-30T20:00:00.123Z", before_enabled=before_enabled
+    )
     assert nc_clean == []
 
-    # Neighbor A1 drops to IDLE -> caught immediately and shown on 6-port tick line
-    snap_drop = _make_fake_snap({"C1": "DISABLED", "C2": "OUTPUT", "A1": "IDLE"}, age_s=3.2)
-    nc_drop = detect_neighbor_changes(before_states, snap_drop, {"C1"}, phase="OFF", utc_ts="2026-12-30T20:00:01.456Z")
+    # Neighbor A1 transitions OUTPUT -> IDLE while switch remains ON: informational NOTE (no false alarm!)
+    snap_note = _make_fake_snap({"C1": "DISABLED", "C2": "OUTPUT", "A1": "IDLE"}, age_s=0.4)
+    nc_note = detect_neighbor_changes(
+        before_states, snap_note, {"C1"}, phase="OFF", utc_ts="2026-12-30T20:00:01.000Z", before_enabled=before_enabled
+    )
+    assert len(nc_note) == 1
+    assert nc_note[0]["severity"] == "note"
+    note_line = format_cycle_tick_line(
+        snap_note,
+        utc_ts="2026-12-30T20:00:01.000Z",
+        elapsed_s=1.0,
+        phase="OFF",
+        stale_after_s=2.0,
+        tick_neighbor_changes=nc_note,
+    )
+    assert "[NOTE NEIGHBOR: A1 OUTPUT->IDLE]" in note_line
+    assert "[ALERT NEIGHBOR" not in note_line
+    # Informational OUTPUT->IDLE note does NOT fail verification when target returns to OUTPUT
+    snap_ok = _make_fake_snap({"C1": "OUTPUT", "C2": "OUTPUT", "A1": "IDLE"}, age_s=0.2)
+    assert verify_cycle_outcome(snap_ok, {"C1"}, nc_note, stale_after_s=2.0, allow_idle=False) == []
+
+    # Neighbor A1 drops to DISABLED (switch turned off) -> CRITICAL alert & verification failure!
+    snap_drop = _make_fake_snap({"C1": "DISABLED", "C2": "OUTPUT", "A1": "DISABLED"}, age_s=3.2)
+    nc_drop = detect_neighbor_changes(
+        before_states, snap_drop, {"C1"}, phase="OFF", utc_ts="2026-12-30T20:00:01.456Z", before_enabled=before_enabled
+    )
     assert len(nc_drop) == 1
+    assert nc_drop[0]["severity"] == "critical"
     assert nc_drop[0]["port"] == "A1"
     assert nc_drop[0]["before"] == "OUTPUT"
-    assert nc_drop[0]["current"] == "IDLE"
+    assert nc_drop[0]["current"] == "DISABLED"
 
     line = format_cycle_tick_line(
         snap_drop,
@@ -253,12 +337,9 @@ def test_cycle_verification_stale_and_neighbor_detection() -> None:
     for p in ALL_PORTS:
         assert f"{p}:" in line
     assert "[STALE 3.2s]" in line
-    assert "[ALERT NEIGHBOR: A1 OUTPUT->IDLE]" in line
+    assert "[ALERT NEIGHBOR: A1 OUTPUT->DISABLED]" in line
 
     # Verification outcomes
-    snap_ok = _make_fake_snap({"C1": "OUTPUT", "C2": "OUTPUT", "A1": "OUTPUT"}, age_s=0.2)
-    assert verify_cycle_outcome(snap_ok, {"C1"}, [], stale_after_s=2.0, allow_idle=False) == []
-
     snap_idle = _make_fake_snap({"C4": "IDLE"}, age_s=0.2)
     errs_idle = verify_cycle_outcome(snap_idle, {"C4"}, [], stale_after_s=2.0, allow_idle=False)
     assert len(errs_idle) == 1 and "OUTPUT" in errs_idle[0]
@@ -271,7 +352,7 @@ def test_cycle_verification_stale_and_neighbor_detection() -> None:
         stale_after_s=2.0,
         allow_idle=False,
     )
-    assert len(errs_bad) == 3  # stale + not OUTPUT + neighbor changed
+    assert len(errs_bad) == 3  # stale + not OUTPUT + critical neighbor changed
 
 
 def test_cli_parser_telemetry_and_cycle_defaults() -> None:
@@ -370,6 +451,62 @@ async def _test_restore_on_with_retry_and_daemon_shutdown_restore() -> None:
         assert fake.calls == [("C1", False), ("C1", True)]
         assert state.get_pending_cycles("bench1") == {}
 
+    # Verify _recover_pending_cycles keeps pending record on BLE failure, and clears once ON succeeds
+    with tempfile.TemporaryDirectory() as td:
+        state = RuntimeStateStore(Path(td) / "state.json")
+        state.set_pending_cycle("bench1", "C2", 1.0)
+        unit = UnitConfig(id="bench1", name="Bench A2345", mac="AA:BB:CC:DD:EE:FF")
+        ctrl = ChargerController(unit, state)
+        # Charger disconnected -> recovery ON fails; patch sleep to 0 so 20 retries complete fast
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(_s: float) -> None:
+            await orig_sleep(0)
+
+        import a2345d
+
+        a2345d.asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            await ctrl._recover_pending_cycles()
+            assert "C2" in ctrl.active_cycles
+            await ctrl.active_cycles["C2"].task
+            # Pending cycle MUST still be retained in state.json because ON never succeeded!
+            assert "C2" in state.get_pending_cycles("bench1")
+
+            # Now attach working charger and run recovery again -> ON succeeds and clears state.json
+            fake2 = _RecoveredCharger()
+            fake2.calls = []
+            ctrl._charger = fake2  # type: ignore[assignment]
+            await ctrl._recover_pending_cycles()
+            await ctrl.active_cycles["C2"].task
+            assert fake2.calls == [("C2", True)]
+            assert state.get_pending_cycles("bench1") == {}
+        finally:
+            a2345d.asyncio.sleep = orig_sleep
+
+    # Verify per-channel lock prevents concurrent double-cycling of the same port
+    with tempfile.TemporaryDirectory() as td:
+        state = RuntimeStateStore(Path(td) / "state.json")
+        unit = UnitConfig(id="bench1", name="Bench A2345", mac="AA:BB:CC:DD:EE:FF")
+        ctrl = ChargerController(unit, state)
+
+        class _SlowCharger(_RecoveredCharger):
+            async def set_port(self, ch: str, on: bool) -> None:
+                await asyncio.sleep(0.05)
+                self.calls.append((ch, on))
+
+        slow = _SlowCharger()
+        slow.calls = []
+        ctrl._charger = slow  # type: ignore[assignment]
+        r1, r2 = await asyncio.gather(
+            ctrl.start_cycle("C1", off_seconds=5.0, wait=False, source="t1"),
+            ctrl.start_cycle("C1", off_seconds=5.0, wait=False, source="t2"),
+            return_exceptions=True,
+        )
+        errs = [r for r in (r1, r2) if isinstance(r, Exception)]
+        assert len(errs) == 1 and "already mid-cycle" in str(errs[0])
+        await ctrl.stop()
+
 
 if __name__ == "__main__":
     test_real_ca00_decode()
@@ -379,4 +516,4 @@ if __name__ == "__main__":
     test_cli_parser_telemetry_and_cycle_defaults()
     asyncio.run(_test_http_api())
     asyncio.run(_test_restore_on_with_retry_and_daemon_shutdown_restore())
-    print("ALL V0.2.1 DAEMON, CLI SAFETY & PROTOCOL TESTS PASSED")
+    print("ALL V0.2.2 SECURITY, DAEMON, CLI SAFETY & PROTOCOL TESTS PASSED")

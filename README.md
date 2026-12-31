@@ -74,12 +74,15 @@ python3 -m venv .venv
 ```
 
 ### Security & File Permissions
-Because this code controls physical USB power, keep the checkout directory, scripts, and `.venv` non-writable by other local users (`755` / `go-w`), and keep credentials/state restricted to the owning user (`600`):
+- **Default API authentication & CSRF defense:** `a2345d` automatically generates a `0600` bearer token at `.api_token` on first start (even on `127.0.0.1`), accepts tokens **only** via the `Authorization: Bearer <token>` header (never `?token=` query strings), rejects cross-origin `Origin` / `Sec-Fetch-Site: cross-site` requests (`403`), and requires `Content-Type: application/json` on all `POST`/`PATCH` calls (`415`). `./a2345` reads `.api_token` automatically; when opening the Web UI (`http://127.0.0.1:8234/`) for the first time, paste the output of `cat .api_token` into the unlock prompt.
+- **Port protection (`protected=true`) is a mistake guard, not access control:** Locking a port prevents accidental clicks, scripts, or MQTT commands from turning it off, while any authenticated HTTP/CLI caller can still override it with `--force` / `{"force": true}`. Treat API bearer tokens (and MQTT broker ACLs) as the access-control boundary.
+- **MQTT broker hardening:** The optional `[mqtt]` bridge is off by default. When enabled, its `set` and `cycle` command topics can switch ports (they honor `protected=true` and cannot pass `force`); always run Mosquitto/your broker with authentication and topic ACLs.
+- **File permissions:** Because this code controls physical USB power, keep the checkout directory, scripts, and `.venv` non-writable by other local users (`755` / `go-w`). `state.json`, `.client_token`, and `.api_token` are created atomically with mode `0600`:
 
 ```bash
 chmod 755 .
 chmod -R go-w .
-chmod 600 .client_token state.json 2>/dev/null || true
+chmod 600 .client_token .api_token state.json 2>/dev/null || true
 ```
 
 ---
@@ -107,13 +110,13 @@ chmod 600 .client_token state.json 2>/dev/null || true
 
 ## Running the Persistent Service & Live Web Dashboard
 
-Start the daemon manually (binds `127.0.0.1:8234` by default using `.default_mac` + `.client_token` with zero config):
+Start the daemon manually (binds `127.0.0.1:8234` by default using `.default_mac` + `.client_token` and an auto-generated `0600` `.api_token`):
 
 ```bash
 ./a2345d
 ```
 
-Then open **http://127.0.0.1:8234/** in your browser for live per-port `V / A / W` readouts, PD voltage-tier badges, 5m/15m/30m power charts & sparklines, inline port naming & lockout toggles, guarded `ON` / `OFF` / `Cycle` buttons, and a live event audit log.
+Then open **http://127.0.0.1:8234/** in your browser (enter the token from `cat .api_token` once to unlock) for live per-port `V / A / W` readouts, PD voltage-tier badges, 5m/15m/30m power charts & sparklines, inline port naming & lockout toggles, guarded `ON` / `OFF` / `Cycle` buttons, and a live event audit log.
 
 ### Exposing on LAN Safely
 `a2345d` **refuses to bind a non-loopback address without an `auth_token`** (unless `--allow-insecure-lan` is explicitly passed behind an authenticated reverse proxy). To serve on your LAN:
@@ -212,9 +215,9 @@ systemctl --user status a2345d
   - `a2345d` additionally persists `pending_cycles` to `state.json`, retries ON up to 20 times on transient BLE drops, restores ON immediately on daemon shutdown, and recovers any overdue cycle on restart.
   - *Hardware timer note:* The `A2345` firmware `0x0209` port timer (`./a2345 timer`) is an **auto-OFF** countdown timer, not a relative auto-ON timer, so software `try/finally` + `a2345d` persistence is the authoritative ON backstop.
 - **Strict verification, stale detection & machine-readable logs:**
-  - `cycle` defaults to `3.0s` OFF and `3.0s` settle (see `./a2345 cycle --help`). Every 1 Hz sample prints absolute UTC with milliseconds (`YYYY-MM-DDTHH:MM:SS.mmmZ`), all 6 ports (`C1`–`C4`, `A1`, `A2`), frame age (`age=...s`), `[STALE ...]` tags beyond `--stale-after` (default `2.0s`), and `[ALERT NEIGHBOR: ...]` if any non-target port changes state.
+  - `cycle` defaults to `3.0s` OFF and `3.0s` settle (see `./a2345 cycle --help`). Every 1 Hz sample prints absolute UTC with milliseconds (`YYYY-MM-DDTHH:MM:SS.mmmZ`), all 6 ports (`C1`–`C4`, `A1`, `A2`), frame age (`age=...s`), `[STALE ...]` tags beyond `--stale-after` (default `2.0s`), `[ALERT NEIGHBOR: ...]` if any non-target port switch changes or becomes `DISABLED`/`CYCLING`, and `[NOTE NEIGHBOR: ...]` for natural `OUTPUT` ↔ `IDLE` load transitions.
   - Stdout/stderr are line-buffered and flushed on every print so piped logs stay synchronized with DUT logs.
-  - After `--settle`, `cycle` exits **`0`** only if the target port is `OUTPUT` (or `IDLE` with `--allow-idle`), no neighbor port changed state, and final telemetry is fresh; otherwise it exits **`1`** (use `--no-verify` to skip verification, or `--json` for full structured samples).
+  - After `--settle`, `cycle` exits **`0`** only if the target port is `OUTPUT` (or `IDLE` with `--allow-idle`), no neighbor port switch/disabled state changed, and final telemetry is fresh; otherwise it exits **`1`** (use `--no-verify` to skip verification, or `--json` for full structured samples including `neighbor_changes` and `neighbor_notes`).
 - **Observed hardware timing:**
   - Via `a2345d`: `status` < 10 ms, port switch ~60 ms
   - Direct BLE: scan + connect + ECDH/AES-GCM handshake ~1.5–3.0 s

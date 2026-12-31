@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import signal
 import sys
 import time
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from aiohttp import web
 from bleak import BleakScanner
@@ -29,6 +31,7 @@ from bleak.backends.scanner import AdvertisementData
 
 from a2345_config import (
     BASE_DIR,
+    DEFAULT_API_TOKEN_PATH,
     AppConfig,
     RuntimeStateStore,
     UnitConfig,
@@ -91,6 +94,7 @@ class ChargerController:
 
         self._charger: A2345Charger | None = None
         self._ble_lock = asyncio.Lock()
+        self._channel_locks: dict[str, asyncio.Lock] = {}
         self._stop = asyncio.Event()
         self._reconnect_now = asyncio.Event()
         self._worker_task: asyncio.Task[None] | None = None
@@ -221,6 +225,8 @@ class ChargerController:
             return
         now = time.time()
         for channel, resume_epoch in pending.items():
+            if channel in self.active_cycles:
+                continue
             delay = max(0.0, resume_epoch - now)
             self.record_event(
                 "cycle_recover",
@@ -229,15 +235,40 @@ class ChargerController:
             )
 
             async def _restore(ch: str = channel, wait_s: float = delay) -> None:
+                restored = False
                 try:
                     if wait_s > 0:
                         await asyncio.sleep(wait_s)
-                    await self.set_port(ch, True, force=True, source="recovery")
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.warning("Recovery ON for %s failed: %s", ch, exc)
+                    for attempt in range(1, 21):
+                        if self._stop.is_set():
+                            break
+                        try:
+                            await self.set_port(ch, True, force=True, source="recovery")
+                            restored = True
+                            self.record_event(
+                                "cycle_recover_complete",
+                                f"Recovered interrupted power cycle on {ch} (restored ON)",
+                                source="recovery",
+                                port=ch,
+                            )
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            _LOGGER.warning("Recovery ON attempt %d for %s failed: %s", attempt, ch, exc)
+                            self.record_event(
+                                "cycle_recover_retry",
+                                f"Recovery ON attempt {attempt} for {ch} failed ({exc}); retrying in 2s",
+                                source="recovery",
+                                port=ch,
+                            )
+                            await asyncio.sleep(2.0)
+                except asyncio.CancelledError:
+                    raise
                 finally:
-                    self.state.clear_pending_cycle(self.unit.id, ch)
+                    # Only clear pending record once ON actually succeeded; otherwise keep it for next reconnect
+                    if restored:
+                        self.state.clear_pending_cycle(self.unit.id, ch)
                     self.active_cycles.pop(ch, None)
+                    self._broadcast("status", self.snapshot())
 
             t = asyncio.create_task(_restore(), name=f"recover-{self.unit.id}-{channel}")
             self.active_cycles[channel] = ActiveCycle(
@@ -500,66 +531,69 @@ class ChargerController:
             raise ProtectedPortError(
                 f"Port {channel} is marked protected. Pass force=true / --force or unlock it first."
             )
-        if channel in self.active_cycles:
-            raise ValueError(f"Port {channel} is already mid-cycle")
 
-        self._require_connected()
-        now = time.time()
-        resume_epoch = now + off_seconds
-        self.state.set_pending_cycle(self.unit.id, channel, resume_epoch)
+        ch_lock = self._channel_locks.setdefault(channel, asyncio.Lock())
+        async with ch_lock:
+            if channel in self.active_cycles:
+                raise ValueError(f"Port {channel} is already mid-cycle")
 
-        await self.set_port(channel, False, force=True, source=source)
-        self.record_event(
-            "cycle_start",
-            f"Power-cycling {channel} (OFF for {off_seconds:.1f}s)",
-            source=source,
-            port=channel,
-            off_seconds=off_seconds,
-        )
+            self._require_connected()
+            now = time.time()
+            resume_epoch = now + off_seconds
+            self.state.set_pending_cycle(self.unit.id, channel, resume_epoch)
 
-        async def _finish_cycle() -> None:
-            restored = False
-            try:
-                await asyncio.sleep(off_seconds)
-            except asyncio.CancelledError:
-                raise
-            finally:
-                # Retry restoring ON even if BLE transiently dropped during the off window
-                for attempt in range(1, 21):
-                    if self._stop.is_set():
-                        break
-                    try:
-                        await self.set_port(channel, True, force=True, source=source)
-                        restored = True
-                        self.record_event(
-                            "cycle_complete",
-                            f"Completed power cycle on {channel} (restored ON)",
-                            source=source,
-                            port=channel,
-                        )
-                        break
-                    except Exception as exc:  # noqa: BLE001
-                        self.record_event(
-                            "cycle_restore_retry",
-                            f"Restore ON attempt {attempt} for {channel} failed ({exc}); retrying in 2s",
-                            source=source,
-                            port=channel,
-                        )
-                        await asyncio.sleep(2.0)
-                if restored:
-                    self.state.clear_pending_cycle(self.unit.id, channel)
-                self.active_cycles.pop(channel, None)
-                self._broadcast("status", self.snapshot())
+            await self.set_port(channel, False, force=True, source=source)
+            self.record_event(
+                "cycle_start",
+                f"Power-cycling {channel} (OFF for {off_seconds:.1f}s)",
+                source=source,
+                port=channel,
+                off_seconds=off_seconds,
+            )
 
-        task = asyncio.create_task(_finish_cycle(), name=f"cycle-{self.unit.id}-{channel}")
-        self.active_cycles[channel] = ActiveCycle(
-            channel=channel,
-            started_epoch=now,
-            resume_epoch=resume_epoch,
-            off_seconds=off_seconds,
-            task=task,
-        )
-        self._broadcast("status", self.snapshot())
+            async def _finish_cycle() -> None:
+                restored = False
+                try:
+                    await asyncio.sleep(off_seconds)
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    # Retry restoring ON even if BLE transiently dropped during the off window
+                    for attempt in range(1, 21):
+                        if self._stop.is_set():
+                            break
+                        try:
+                            await self.set_port(channel, True, force=True, source=source)
+                            restored = True
+                            self.record_event(
+                                "cycle_complete",
+                                f"Completed power cycle on {channel} (restored ON)",
+                                source=source,
+                                port=channel,
+                            )
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            self.record_event(
+                                "cycle_restore_retry",
+                                f"Restore ON attempt {attempt} for {channel} failed ({exc}); retrying in 2s",
+                                source=source,
+                                port=channel,
+                            )
+                            await asyncio.sleep(2.0)
+                    if restored:
+                        self.state.clear_pending_cycle(self.unit.id, channel)
+                    self.active_cycles.pop(channel, None)
+                    self._broadcast("status", self.snapshot())
+
+            task = asyncio.create_task(_finish_cycle(), name=f"cycle-{self.unit.id}-{channel}")
+            self.active_cycles[channel] = ActiveCycle(
+                channel=channel,
+                started_epoch=now,
+                resume_epoch=resume_epoch,
+                off_seconds=off_seconds,
+                task=task,
+            )
+            self._broadcast("status", self.snapshot())
         if wait:
             await task
         return self.snapshot()
@@ -696,6 +730,24 @@ class ChargerController:
         return [pt for pt in self.history if pt["t"] >= cutoff]
 
 
+def _is_same_origin(origin: str, host: str) -> bool:
+    """Return True only when an HTTP Origin header matches the request Host."""
+    raw = origin.strip()
+    if not raw or raw.lower() == "null":
+        return False
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    return parsed.netloc.lower() == host.strip().lower()
+
+
+def _extract_bearer_token(request: web.Request) -> str:
+    header = request.headers.get("Authorization", "")
+    if header.lower().startswith("bearer "):
+        return header[7:].strip()
+    return ""
+
+
 def build_web_app(
     config: AppConfig,
     controllers: dict[str, ChargerController],
@@ -704,20 +756,32 @@ def build_web_app(
     auth_token = config.server.auth_token.strip()
 
     @web.middleware
-    async def auth_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
-        if not auth_token:
-            return await handler(request)
-        # Allow static dashboard HTML and health probe without auth so UI can prompt for token
-        if request.path in ("/", "/api/auth-check"):
-            return await handler(request)
-        header = request.headers.get("Authorization", "")
-        query_tok = request.query.get("token", "")
-        provided = header[7:].strip() if header.lower().startswith("bearer ") else query_tok
-        if provided != auth_token:
-            return web.json_response({"error": "Unauthorized", "auth_required": True}, status=401)
+    async def security_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+        # 1. CSRF / cross-origin defense: reject foreign Origin or cross-site state changes
+        origin = request.headers.get("Origin")
+        if origin is not None and not _is_same_origin(origin, request.host):
+            return web.json_response({"error": "Forbidden: cross-origin request rejected"}, status=403)
+        fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if fetch_site == "cross-site" and request.method in ("POST", "PATCH", "PUT", "DELETE"):
+            return web.json_response({"error": "Forbidden: cross-site state-changing request rejected"}, status=403)
+
+        # 2. Require application/json on POST/PATCH/PUT (blocks form and simple-fetch CSRF)
+        if request.method in ("POST", "PATCH", "PUT"):
+            if request.content_type.lower() != "application/json":
+                return web.json_response(
+                    {"error": "Unsupported Media Type: Content-Type must be application/json"},
+                    status=415,
+                )
+
+        # 3. Bearer token auth (Authorization header only; ?token= query form is rejected)
+        if auth_token and request.path not in ("/", "/api/auth-check"):
+            provided = _extract_bearer_token(request)
+            if not provided or not secrets.compare_digest(provided, auth_token):
+                return web.json_response({"error": "Unauthorized", "auth_required": True}, status=401)
+
         return await handler(request)
 
-    app = web.Application(middlewares=[auth_middleware])
+    app = web.Application(middlewares=[security_middleware])
     app["controllers"] = controllers
     app["config"] = config
     app["mqtt_bridge"] = mqtt_bridge
@@ -743,10 +807,9 @@ def build_web_app(
     async def handle_auth_check(request: web.Request) -> web.Response:
         if not auth_token:
             return web.json_response({"auth_required": False, "authenticated": True})
-        header = request.headers.get("Authorization", "")
-        query_tok = request.query.get("token", "")
-        provided = header[7:].strip() if header.lower().startswith("bearer ") else query_tok
-        return web.json_response({"auth_required": True, "authenticated": (provided == auth_token)})
+        provided = _extract_bearer_token(request)
+        ok = bool(provided) and secrets.compare_digest(provided, auth_token)
+        return web.json_response({"auth_required": True, "authenticated": ok})
 
     async def handle_units(_request: web.Request) -> web.Response:
         return web.json_response(
@@ -997,6 +1060,12 @@ async def run_daemon(args: argparse.Namespace) -> int:
         config.server.auth_token = args.auth_token
     if args.allow_insecure_lan:
         config.server.allow_insecure_lan = True
+    if args.no_auth:
+        config.server.auth_token = ""
+    elif not config.server.auth_token:
+        # Auto-generate/load a 0600 local API bearer token by default (even on loopback)
+        config.server.auth_token = load_or_create_token(DEFAULT_API_TOKEN_PATH, nbytes=24)
+        _LOGGER.info("Using auto-generated API bearer token from %s (mode 0600)", DEFAULT_API_TOKEN_PATH)
     if args.mac:
         config.units = [
             UnitConfig(
@@ -1101,7 +1170,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default=None, help="HTTP bind host (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=None, help="HTTP bind port (default: 8234)")
     p.add_argument("--unix-socket", default=None, help="Optional Unix domain socket path")
-    p.add_argument("--auth-token", default=None, help="Bearer token for API/Web UI auth")
+    p.add_argument("--auth-token", default=None, help="Bearer token for API/Web UI auth (default: auto-generated .api_token)")
+    p.add_argument("--no-auth", action="store_true", help="Disable bearer token auth on loopback (Origin & Content-Type CSRF guards still apply)")
     p.add_argument("--allow-insecure-lan", action="store_true", help="Allow non-loopback bind without auth_token")
     p.add_argument("--debug", action="store_true", help="Enable verbose logging")
     return p

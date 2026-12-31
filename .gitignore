@@ -9,6 +9,8 @@ dist/
 .pytest_cache/
 
 # Local device state & credentials (NEVER commit)
+.api_token
+.api_token*
 .client_token
 .client_token*
 .default_mac

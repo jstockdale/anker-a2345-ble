@@ -8,13 +8,15 @@ state_file = "state.json"
 host = "127.0.0.1"          # Use "0.0.0.0" + auth_token to expose on LAN
 port = 8234
 # unix_socket = "/run/user/1000/a2345d.sock"
-auth_token = ""             # Or set A2345_AUTH_TOKEN env var
+auth_token = ""             # Empty = auto-generate 0600 .api_token (or set A2345_AUTH_TOKEN)
 allow_insecure_lan = false
 history_seconds = 1800      # 30 minutes of 1 Hz in-memory history
 stale_after_seconds = 20.0  # Force BLE reconnect if 4303 telemetry stalls
 # event_log_path = "events.jsonl"
 
 # Optional local MQTT bridge (requires: ./.venv/bin/pip install aiomqtt)
+# Note: when enabled, `<prefix>/<unit>/ports/<port>/set` and `/cycle` can switch power
+# (respecting port protection, without force). Use a broker with auth + topic ACLs!
 [mqtt]
 enabled = false
 host = "127.0.0.1"

@@ -26,6 +26,7 @@ DEFAULT_CONFIG_PATH = BASE_DIR / "config.toml"
 DEFAULT_STATE_PATH = BASE_DIR / "state.json"
 DEFAULT_MAC_PATH = BASE_DIR / ".default_mac"
 DEFAULT_TOKEN_PATH = BASE_DIR / ".client_token"
+DEFAULT_API_TOKEN_PATH = BASE_DIR / ".api_token"
 
 
 def is_loopback_host(host: str) -> bool:
@@ -38,16 +39,43 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
-def load_or_create_token(path: Path) -> str:
+def _write_text_0600(path: Path, content: str) -> None:
+    """Atomically write text file with strict 0600 permissions from creation."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    tmp.replace(path)
+
+
+def load_or_create_token(path: Path, *, nbytes: int = 16) -> str:
     if path.exists():
         tok = path.read_text(encoding="utf-8").strip()
         if tok:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
             return tok
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tok = secrets.token_hex(16)
-    path.write_text(tok + "\n", encoding="utf-8")
-    os.chmod(path, 0o600)
+    tok = secrets.token_hex(nbytes)
+    _write_text_0600(path, tok + "\n")
     return tok
+
+
+def load_api_token_if_present(path: Path = DEFAULT_API_TOKEN_PATH) -> str:
+    if path.exists():
+        return path.read_text(encoding="utf-8").strip()
+    return ""
 
 
 @dataclass
@@ -203,6 +231,10 @@ class RuntimeStateStore:
         if not self.path.exists():
             return
         try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+        try:
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 self._data = loaded
@@ -211,10 +243,7 @@ class RuntimeStateStore:
             self._data = {"units": {}}
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self._data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        tmp.replace(self.path)
+        _write_text_0600(self.path, json.dumps(self._data, indent=2, sort_keys=True) + "\n")
 
     def _unit_bucket(self, unit_id: str) -> dict[str, Any]:
         units = self._data.setdefault("units", {})

@@ -237,8 +237,8 @@
 <div class="modal-backdrop" id="authModal">
   <div class="modal">
     <h2>Authentication Required</h2>
-    <p>This <code>a2345d</code> instance requires a bearer token.</p>
-    <input type="password" id="authInput" placeholder="Enter auth token">
+    <p>This <code>a2345d</code> instance requires a bearer token. Run <code>cat .api_token</code> on the host (or check <code>config.toml</code>).</p>
+    <input type="password" id="authInput" placeholder="Enter auth token" autocomplete="off">
     <div class="modal-actions">
       <button id="authSaveBtn" class="btn-cyc">Unlock</button>
     </div>
@@ -712,13 +712,20 @@ async function loadHistoryAndEvents() {
   renderEvents();
 }
 
-function startStream() {
-  if (sse) { sse.close(); sse = null; }
-  const q = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
-  sse = new EventSource(`${unitPrefix()}/stream${q}`);
-  sse.addEventListener('status', (ev) => {
-    const msg = JSON.parse(ev.data);
-    const snap = msg.data;
+let sseAbort = null;
+let sseRetryTimer = null;
+
+function handleSseFrame(rawEvent) {
+  let evName = 'message';
+  const dataLines = [];
+  for (const line of rawEvent.split('\n')) {
+    if (line.startsWith('event:')) evName = line.slice(6).trim();
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+  }
+  if (!dataLines.length) return;
+  const payload = JSON.parse(dataLines.join('\n'));
+  if (evName === 'status') {
+    const snap = payload.data;
     renderStatus(snap);
     if (snap?.ble?.connected && snap?.ble?.has_telemetry) {
       const nowSec = Math.floor(Date.now() / 1000);
@@ -734,15 +741,53 @@ function startStream() {
         drawSparks();
       }
     }
-  });
-  sse.addEventListener('event', (ev) => {
-    const msg = JSON.parse(ev.data);
-    if (msg.data) {
-      eventLog.push(msg.data);
-      if (eventLog.length > 300) eventLog.shift();
-      renderEvents();
+  } else if (evName === 'event' && payload.data) {
+    eventLog.push(payload.data);
+    if (eventLog.length > 300) eventLog.shift();
+    renderEvents();
+  }
+}
+
+function startStream() {
+  if (sseRetryTimer) { clearTimeout(sseRetryTimer); sseRetryTimer = null; }
+  if (sseAbort) { sseAbort.abort(); sseAbort = null; }
+  const ctrl = new AbortController();
+  sseAbort = ctrl;
+  const url = `${unitPrefix()}/stream`;
+
+  (async () => {
+    try {
+      const headers = { 'Accept': 'text/event-stream' };
+      if (authToken) headers['Authorization'] = 'Bearer ' + authToken;
+      const res = await fetch(url, { headers, signal: ctrl.signal, cache: 'no-store' });
+      if (res.status === 401) {
+        document.getElementById('authModal').classList.add('open');
+        return;
+      }
+      if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const frame = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 2);
+          if (frame && !frame.startsWith(':')) {
+            try { handleSseFrame(frame); } catch (_) {}
+          }
+        }
+      }
+    } catch (e) {
+      if (ctrl.signal.aborted) return;
     }
-  });
+    if (!ctrl.signal.aborted) {
+      sseRetryTimer = setTimeout(startStream, 2000);
+    }
+  })();
 }
 
 async function bootstrap() {
@@ -790,11 +835,11 @@ document.querySelectorAll('.win-btns button').forEach(btn => {
 });
 
 document.getElementById('btnRefresh').onclick = async () => {
-  try { await apiFetch(`${unitPrefix()}/refresh`, { method: 'POST' }); toast('Config refresh sent'); }
+  try { await apiFetch(`${unitPrefix()}/refresh`, { method: 'POST', body: '{}' }); toast('Config refresh sent'); }
   catch (e) { toast(e.message, true); }
 };
 document.getElementById('btnReconnect').onclick = async () => {
-  try { await apiFetch(`${unitPrefix()}/reconnect`, { method: 'POST' }); toast('BLE reconnect scheduled'); }
+  try { await apiFetch(`${unitPrefix()}/reconnect`, { method: 'POST', body: '{}' }); toast('BLE reconnect scheduled'); }
   catch (e) { toast(e.message, true); }
 };
 document.getElementById('authSaveBtn').onclick = async () => {
