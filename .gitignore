@@ -1,0 +1,25 @@
+# Python / virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Local device state & credentials (NEVER commit)
+.client_token
+.client_token*
+.default_mac
+.env
+
+# Local BLE captures, scans, GATT dumps, and scratch references
+captures/
+*.log
+*.jsonl
+
+# OS / editor noise
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anker-a2345-ble"
+version = "0.1.0"
+description = "Offline Linux BLE controller and FF09/GATT toolkit for Anker Prime 250W (A2345) per-port USB-C power cycling"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "John Stockdale" },
+]
+keywords = ["anker", "a2345", "anker-prime", "ble", "bluetooth", "usb-c", "power-cycling", "linux", "bluez"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Hardware",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "bleak>=0.19.0",
+    "cryptography>=41.0.0",
+    "SolixBLE @ git+https://github.com/flip-dots/SolixBLE.git@85438515c9c9a6348061692a915d095f6945f8f7",
+]
+
+[project.urls]
+Homepage = "https://github.com/jstockdale/anker-a2345-ble"
+Repository = "https://github.com/jstockdale/anker-a2345-ble"
+Issues = "https://github.com/jstockdale/anker-a2345-ble/issues"
+
+[project.scripts]
+a2345 = "a2345_ctl:main"
+a2345-probe = "anker_a2345_probe:main"
+
+[tool.setuptools]
+py-modules = ["a2345_ctl", "anker_a2345_probe", "ff09_proto"]
