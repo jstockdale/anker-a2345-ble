@@ -12,6 +12,9 @@ dist/
 .client_token
 .client_token*
 .default_mac
+config.toml
+state.json
+state.json.tmp
 .env
 
 # Local BLE captures, scans, GATT dumps, and scratch references

@@ -1,0 +1,45 @@
+# Example configuration for a2345d (copy to config.toml to customize).
+# If config.toml does not exist, a2345d automatically uses .default_mac + .client_token
+# and listens on http://127.0.0.1:8234/.
+
+state_file = "state.json"
+
+[server]
+host = "127.0.0.1"          # Use "0.0.0.0" + auth_token to expose on LAN
+port = 8234
+# unix_socket = "/run/user/1000/a2345d.sock"
+auth_token = ""             # Or set A2345_AUTH_TOKEN env var
+allow_insecure_lan = false
+history_seconds = 1800      # 30 minutes of 1 Hz in-memory history
+stale_after_seconds = 20.0  # Force BLE reconnect if 4303 telemetry stalls
+# event_log_path = "events.jsonl"
+
+# Optional local MQTT bridge (requires: ./.venv/bin/pip install aiomqtt)
+[mqtt]
+enabled = false
+host = "127.0.0.1"
+port = 1883
+username = ""
+password = ""               # Or set A2345_MQTT_PASSWORD env var
+tls = false
+topic_prefix = "a2345"
+publish_interval_s = 1.0
+
+# One or more A2345 units.
+# Port labels & protected flags can also be edited live via Web UI or `./a2345 label` / `./a2345 protect`
+# (and cleared anytime to revert back to bare port names C1..C4 / A1 / A2).
+[[units]]
+id = "bench1"
+name = "Lab Bench A2345"
+mac = "AA:BB:CC:DD:EE:FF"
+token_file = ".client_token"
+# adapter = "hci0"
+
+[units.ports]
+# Optional initial labels/protections (omit or leave empty to keep bare port names)
+c1 = { label = "", protected = false }
+c2 = { label = "", protected = false }
+c3 = { label = "", protected = false }
+c4 = { label = "", protected = false }
+a1 = { label = "", protected = false }
+a2 = { label = "", protected = false }

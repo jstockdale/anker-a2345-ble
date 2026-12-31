@@ -1,0 +1,811 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anker Prime 250W (A2345) — Live Telemetry &amp; Port Control</title>
+<style>
+  :root {
+    --bg: #0b1018;
+    --panel: #111827;
+    --panel-2: #161f31;
+    --border: #243047;
+    --text: #e5edf8;
+    --muted: #8b9bb4;
+    --cyan: #22d3ee;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --violet: #a78bfa;
+    --sky: #60a5fa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at top right, #132036 0%, var(--bg) 52%);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+    line-height: 1.4;
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 20px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 14px; padding: 16px 20px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; margin-bottom: 18px;
+  }
+  .title-block { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 1.18rem; font-weight: 650; letter-spacing: 0.01em; }
+  .sub { font-family: var(--mono); font-size: 0.78rem; color: var(--muted); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; font-size: 0.74rem; font-weight: 600; font-family: var(--mono);
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--muted);
+  }
+  .pill.ok { color: var(--emerald); border-color: rgba(52,211,153,0.35); background: rgba(52,211,153,0.1); }
+  .pill.warn { color: var(--amber); border-color: rgba(251,191,36,0.4); background: rgba(251,191,36,0.1); }
+  .pill.err { color: var(--rose); border-color: rgba(251,113,133,0.4); background: rgba(251,113,133,0.1); }
+  .pill.cyan { color: var(--cyan); border-color: rgba(34,211,238,0.35); background: rgba(34,211,238,0.1); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .hdr-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  select, button, input {
+    font-family: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 0.82rem;
+  }
+  button { cursor: pointer; font-weight: 600; transition: border-color 0.12s, background 0.12s, opacity 0.12s; }
+  button:hover:not(:disabled) { border-color: #47608a; background: #1d2940; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.btn-on { border-color: rgba(52,211,153,0.4); color: var(--emerald); }
+  button.btn-on:hover:not(:disabled) { background: rgba(52,211,153,0.15); }
+  button.btn-off { border-color: rgba(251,113,133,0.4); color: var(--rose); }
+  button.btn-off:hover:not(:disabled) { background: rgba(251,113,133,0.15); }
+  button.btn-cyc { border-color: rgba(34,211,238,0.4); color: var(--cyan); }
+  button.btn-cyc:hover:not(:disabled) { background: rgba(34,211,238,0.15); }
+
+  .summary-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px 20px; margin-bottom: 18px;
+  }
+  .summary-top {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+    gap: 12px; margin-bottom: 10px;
+  }
+  .total-w { font-family: var(--mono); font-size: 1.7rem; font-weight: 700; }
+  .total-w span { font-size: 0.9rem; color: var(--muted); font-weight: 500; }
+  .bar-track {
+    height: 12px; background: #0c1320; border-radius: 999px; overflow: hidden;
+    display: flex; border: 1px solid var(--border); margin-bottom: 14px;
+  }
+  .bar-seg { height: 100%; transition: width 0.35s ease; }
+  .chart-header {
+    display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;
+  }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 0.76rem; font-family: var(--mono); color: var(--muted); }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 3px; border-radius: 2px; }
+  .win-btns { display: inline-flex; gap: 4px; }
+  .win-btns button { padding: 3px 8px; font-size: 0.74rem; font-family: var(--mono); }
+  .win-btns button.active { border-color: var(--cyan); color: var(--cyan); background: rgba(34,211,238,0.12); }
+  canvas.main-chart { width: 100%; height: 160px; display: block; border-radius: 8px; background: #0c121e; border: 1px solid #1b2538; }
+
+  .section-label {
+    font-size: 0.76rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--muted); margin: 18px 0 10px 2px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .grid-c { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-a { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 820px) { .grid-c, .grid-a { grid-template-columns: 1fr; } }
+
+  .port-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px; display: flex; flex-direction: column; gap: 12px; position: relative;
+  }
+  .port-card.state-OUTPUT { border-color: rgba(52,211,153,0.38); }
+  .port-card.state-DISABLED { border-color: rgba(251,113,133,0.38); opacity: 0.9; }
+  .port-card.state-CYCLING { border-color: rgba(251,191,36,0.6); }
+
+  .port-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .port-id-group { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .port-badge {
+    font-family: var(--mono); font-weight: 700; font-size: 0.88rem;
+    padding: 3px 9px; border-radius: 7px; background: var(--panel-2); border: 1px solid var(--border);
+  }
+  .label-display {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 0.9rem; font-weight: 600;
+    color: var(--text); cursor: pointer; padding: 2px 6px; border-radius: 6px;
+    border: 1px dashed transparent; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .label-display:hover { border-color: var(--border); background: var(--panel-2); }
+  .label-display.empty { color: var(--muted); font-weight: 400; font-size: 0.8rem; }
+  .label-editor { display: inline-flex; align-items: center; gap: 4px; }
+  .label-editor input { padding: 3px 7px; width: 145px; font-size: 0.82rem; }
+  .label-editor button { padding: 3px 7px; font-size: 0.75rem; }
+
+  .lock-btn {
+    padding: 3px 8px; font-size: 0.75rem; font-family: var(--mono);
+    border-radius: 7px; display: inline-flex; align-items: center; gap: 4px;
+  }
+  .lock-btn.locked { border-color: rgba(251,191,36,0.55); color: var(--amber); background: rgba(251,191,36,0.12); }
+
+  .metrics-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .metric-box {
+    background: #0d1422; border: 1px solid #1c273c; border-radius: 9px; padding: 8px 10px;
+  }
+  .metric-k { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .metric-v { font-family: var(--mono); font-size: 1.12rem; font-weight: 700; margin-top: 2px; }
+
+  canvas.spark { width: 100%; height: 42px; display: block; border-radius: 6px; background: #0c121e; border: 1px solid #192235; }
+
+  .controls-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .controls-row input.cyc-sec { width: 56px; text-align: center; font-family: var(--mono); padding: 5px 6px; }
+  .paired-note { font-size: 0.75rem; color: var(--muted); font-family: var(--mono); }
+
+  .events-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 14px 18px; margin-top: 18px;
+  }
+  .events-list {
+    font-family: var(--mono); font-size: 0.76rem; max-height: 200px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 5px; margin-top: 8px;
+  }
+  .ev-row { display: flex; gap: 10px; color: #cbd5e1; border-bottom: 1px solid #172033; padding-bottom: 4px; }
+  .ev-ts { color: var(--muted); white-space: nowrap; }
+  .ev-kind { color: var(--cyan); min-width: 115px; }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(5, 9, 16, 0.78);
+    display: none; align-items: center; justify-content: center; z-index: 50; padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 20px; max-width: 420px; width: 100%; display: flex; flex-direction: column; gap: 12px;
+  }
+  .modal h2 { margin: 0; font-size: 1.02rem; }
+  .modal p { margin: 0; color: var(--muted); font-size: 0.86rem; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+  .toast {
+    position: fixed; bottom: 18px; right: 18px; background: #172235; color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px;
+    font-size: 0.82rem; font-family: var(--mono); opacity: 0; pointer-events: none;
+    transition: opacity 0.2s; z-index: 60;
+  }
+  .toast.show { opacity: 1; }
+  .toast.err { border-color: rgba(251,113,133,0.6); color: var(--rose); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title-block">
+      <div>
+        <h1 id="unitTitle">Anker Prime 250W (A2345)</h1>
+        <div class="sub" id="unitSub">Connecting to a2345d…</div>
+      </div>
+      <span class="pill" id="blePill"><span class="dot"></span><span id="bleText">LOADING</span></span>
+      <span class="pill" id="rssiPill">RSSI --</span>
+      <span class="pill" id="freshPill">Age --</span>
+      <span class="pill cyan" id="modePill" style="display:none"></span>
+    </div>
+    <div class="hdr-actions">
+      <select id="unitSelect" style="display:none"></select>
+      <button id="btnRefresh" title="Send 0x4200 config refresh">Refresh Config</button>
+      <button id="btnReconnect" title="Force BLE reconnect">Reconnect</button>
+    </div>
+  </header>
+
+  <section class="summary-card">
+    <div class="summary-top">
+      <div class="total-w" id="totalW">0.00 W <span>/ 250 W max</span></div>
+      <div class="sub" id="devMeta">Brightness: -- · Frames: 0</div>
+    </div>
+    <div class="bar-track" id="powerBar"></div>
+    <div class="chart-header">
+      <div class="legend" id="chartLegend"></div>
+      <div class="win-btns">
+        <button data-min="5" class="active">5m</button>
+        <button data-min="15">15m</button>
+        <button data-min="30">30m</button>
+      </div>
+    </div>
+    <canvas class="main-chart" id="mainChart"></canvas>
+  </section>
+
+  <div class="section-label">
+    <span>USB-C Ports (Independently Switchable)</span>
+    <span class="sub">Click any port label to rename or clear back to default port name</span>
+  </div>
+  <section class="grid-c" id="gridC"></section>
+
+  <div class="section-label">
+    <span>USB-A Ports</span>
+    <span class="sub">A1 &amp; A2 share one firmware switch (A1/A2) with independent telemetry</span>
+  </div>
+  <section class="grid-a" id="gridA"></section>
+
+  <section class="events-card">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <strong style="font-size:0.86rem;">Recent Events &amp; Command Audit Log</strong>
+      <span class="sub" id="eventCount">0 events</span>
+    </div>
+    <div class="events-list" id="eventsList"></div>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="authModal">
+  <div class="modal">
+    <h2>Authentication Required</h2>
+    <p>This <code>a2345d</code> instance requires a bearer token.</p>
+    <input type="password" id="authInput" placeholder="Enter auth token">
+    <div class="modal-actions">
+      <button id="authSaveBtn" class="btn-cyc">Unlock</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="confirmModal">
+  <div class="modal">
+    <h2 id="confirmTitle">Confirm Action</h2>
+    <p id="confirmBody"></p>
+    <div class="modal-actions">
+      <button id="confirmCancel">Cancel</button>
+      <button id="confirmOk" class="btn-off">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const PORT_COLORS = {
+  C1: '#22d3ee',
+  C2: '#34d399',
+  C3: '#fbbf24',
+  C4: '#a78bfa',
+  A1: '#60a5fa',
+  A2: '#f472b6',
+};
+const C_PORTS = ['C1', 'C2', 'C3', 'C4'];
+const A_PORTS = ['A1', 'A2'];
+const ALL_PORTS = [...C_PORTS, ...A_PORTS];
+
+let authToken = localStorage.getItem('a2345_token') || '';
+let currentUnit = null;
+let currentSnap = null;
+let historySamples = [];
+let historyMinutes = 5;
+let eventLog = [];
+let sse = null;
+let editingPort = null;
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+function apiHeaders() {
+  const h = { 'Content-Type': 'application/json' };
+  if (authToken) h['Authorization'] = 'Bearer ' + authToken;
+  return h;
+}
+
+function unitPrefix() {
+  return currentUnit ? `/api/units/${encodeURIComponent(currentUnit)}` : '/api';
+}
+
+async function apiFetch(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { ...apiHeaders(), ...(opts.headers || {}) } });
+  if (res.status === 401) {
+    document.getElementById('authModal').classList.add('open');
+    throw new Error('Authentication required');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function confirmDialog(title, body, okLabel = 'Confirm') {
+  return new Promise((resolve) => {
+    const bd = document.getElementById('confirmModal');
+    document.getElementById('confirmTitle').textContent = title;
+    document.getElementById('confirmBody').textContent = body;
+    const okBtn = document.getElementById('confirmOk');
+    const cancelBtn = document.getElementById('confirmCancel');
+    okBtn.textContent = okLabel;
+    bd.classList.add('open');
+    const cleanup = (val) => {
+      bd.classList.remove('open');
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      resolve(val);
+    };
+    okBtn.onclick = () => cleanup(true);
+    cancelBtn.onclick = () => cleanup(false);
+  });
+}
+
+function buildLegend() {
+  const leg = document.getElementById('chartLegend');
+  leg.innerHTML = ALL_PORTS.map(p =>
+    `<span class="legend-item"><span class="swatch" style="background:${PORT_COLORS[p]}"></span>${p}</span>`
+  ).join('') + `<span class="legend-item"><span class="swatch" style="background:#e5edf8"></span>Total</span>`;
+}
+
+function createPortCard(port) {
+  const isA = port.startsWith('A');
+  const card = document.createElement('div');
+  card.className = 'port-card';
+  card.id = `card-${port}`;
+  card.innerHTML = `
+    <div class="port-head">
+      <div class="port-id-group">
+        <span class="port-badge" style="color:${PORT_COLORS[port]}">${port}</span>
+        <span class="label-display empty" id="lbl-${port}" title="Click to set or clear device name">+ name</span>
+        <span class="label-editor" id="edit-${port}" style="display:none">
+          <input type="text" id="inp-${port}" placeholder="Device name (empty=port)">
+          <button id="save-${port}" class="btn-cyc">Save</button>
+          <button id="clr-${port}" title="Clear back to bare port name">Clear</button>
+        </span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <span class="pill cyan" id="pd-${port}" style="display:none"></span>
+        <span class="pill" id="st-${port}">--</span>
+        <button class="lock-btn" id="lock-${port}" title="Toggle port protection lockout">Unlocked</button>
+      </div>
+    </div>
+    <div class="metrics-row">
+      <div class="metric-box"><div class="metric-k">Power</div><div class="metric-v" id="w-${port}">0.00 W</div></div>
+      <div class="metric-box"><div class="metric-k">Voltage</div><div class="metric-v" id="v-${port}">0.000 V</div></div>
+      <div class="metric-box"><div class="metric-k">Current</div><div class="metric-v" id="a-${port}">0.000 A</div></div>
+    </div>
+    <canvas class="spark" id="spark-${port}"></canvas>
+    <div class="controls-row">
+      <button class="btn-on" id="on-${port}">ON</button>
+      <button class="btn-off" id="off-${port}">OFF</button>
+      <button class="btn-cyc" id="cyc3-${port}">Cycle 3s</button>
+      <button class="btn-cyc" id="cyc7-${port}">Cycle 7s</button>
+      <input class="cyc-sec" id="cycsec-${port}" type="number" min="1" max="3600" value="10" title="Custom off seconds">
+      <button class="btn-cyc" id="cycc-${port}">Cycle</button>
+      ${isA ? '<span class="paired-note">Shared A1/A2 switch</span>' : ''}
+    </div>
+  `;
+
+  // Inline label editing
+  const lblEl = card.querySelector(`#lbl-${port}`);
+  const editEl = card.querySelector(`#edit-${port}`);
+  const inpEl = card.querySelector(`#inp-${port}`);
+
+  function openEdit() {
+    editingPort = port;
+    const cur = currentSnap?.ports?.[port]?.label || '';
+    inpEl.value = cur;
+    lblEl.style.display = 'none';
+    editEl.style.display = 'inline-flex';
+    inpEl.focus();
+    inpEl.select();
+  }
+  function closeEdit() {
+    editingPort = null;
+    editEl.style.display = 'none';
+    lblEl.style.display = 'inline-flex';
+  }
+  async function saveLabel(val) {
+    try {
+      const snap = await apiFetch(`${unitPrefix()}/ports/${port}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ label: val, source: 'web-ui' }),
+      });
+      closeEdit();
+      renderStatus(snap);
+      toast(val ? `${port} labeled "${val}"` : `${port} reset to bare port name`);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+  lblEl.onclick = openEdit;
+  card.querySelector(`#save-${port}`).onclick = () => saveLabel(inpEl.value.trim());
+  card.querySelector(`#clr-${port}`).onclick = () => saveLabel('');
+  inpEl.onkeydown = (ev) => {
+    if (ev.key === 'Enter') saveLabel(inpEl.value.trim());
+    if (ev.key === 'Escape') closeEdit();
+  };
+
+  // Protection lock toggle
+  card.querySelector(`#lock-${port}`).onclick = async () => {
+    const curProt = !!currentSnap?.ports?.[port]?.protected;
+    try {
+      const snap = await apiFetch(`${unitPrefix()}/ports/${port}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ protected: !curProt, source: 'web-ui' }),
+      });
+      renderStatus(snap);
+      toast(`${port} ${!curProt ? 'protected (locked)' : 'unlocked'}`);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+
+  async function doSwitch(on) {
+    const pinfo = currentSnap?.ports?.[port];
+    if (!on && pinfo?.output_active) {
+      const ok = await confirmDialog(
+        `Turn ${pinfo.display_name} OFF?`,
+        `Currently delivering ${pinfo.power_w.toFixed(2)} W (${pinfo.voltage_v.toFixed(2)} V). Power will cut to 0.000 V immediately.`,
+        'Turn OFF'
+      );
+      if (!ok) return;
+    }
+    try {
+      const snap = await apiFetch(`${unitPrefix()}/ports/${port}/${on ? 'on' : 'off'}`, {
+        method: 'POST',
+        body: JSON.stringify({ source: 'web-ui' }),
+      });
+      renderStatus(snap);
+      toast(`${port} -> ${on ? 'ON' : 'OFF'}`);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
+  async function doCycle(secs) {
+    const pinfo = currentSnap?.ports?.[port];
+    const ok = await confirmDialog(
+      `Power-cycle ${pinfo?.display_name || port} for ${secs}s?`,
+      `Port will be cut to 0.000 V for ${secs} seconds and then automatically turned back ON.`,
+      `Cycle ${secs}s`
+    );
+    if (!ok) return;
+    try {
+      const snap = await apiFetch(`${unitPrefix()}/ports/${port}/cycle`, {
+        method: 'POST',
+        body: JSON.stringify({ off_seconds: secs, source: 'web-ui' }),
+      });
+      renderStatus(snap);
+      toast(`Cycling ${port} OFF for ${secs}s…`);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
+  card.querySelector(`#on-${port}`).onclick = () => doSwitch(true);
+  card.querySelector(`#off-${port}`).onclick = () => doSwitch(false);
+  card.querySelector(`#cyc3-${port}`).onclick = () => doCycle(3);
+  card.querySelector(`#cyc7-${port}`).onclick = () => doCycle(7);
+  card.querySelector(`#cycc-${port}`).onclick = () => {
+    const v = parseFloat(card.querySelector(`#cycsec-${port}`).value || '3');
+    if (!Number.isFinite(v) || v <= 0) return toast('Enter valid seconds', true);
+    doCycle(v);
+  };
+
+  return card;
+}
+
+function renderStatus(snap) {
+  if (!snap) return;
+  currentSnap = snap;
+  document.getElementById('unitTitle').textContent = snap.name || snap.ble_name || 'Anker Prime 250W';
+  document.getElementById('unitSub').textContent = `${snap.ble_name} · ${snap.address} · unit=${snap.id}`;
+
+  const ble = snap.ble || {};
+  const blePill = document.getElementById('blePill');
+  const bleText = document.getElementById('bleText');
+  if (ble.pairing_required) {
+    blePill.className = 'pill warn'; bleText.textContent = 'PRESS DIAL TO PAIR';
+  } else if (ble.connected && !ble.stale) {
+    blePill.className = 'pill ok'; bleText.textContent = 'BLE CONNECTED';
+  } else if (ble.connected && ble.stale) {
+    blePill.className = 'pill warn'; bleText.textContent = 'STALE';
+  } else {
+    blePill.className = 'pill err'; bleText.textContent = 'RECONNECTING';
+  }
+
+  document.getElementById('rssiPill').textContent = ble.rssi != null ? `RSSI ${ble.rssi} dBm` : 'RSSI --';
+  document.getElementById('freshPill').textContent = ble.telemetry_age_s != null ? `Age ${ble.telemetry_age_s.toFixed(1)}s` : 'Age --';
+
+  const dev = snap.device || {};
+  const modePill = document.getElementById('modePill');
+  if (dev.charging_mode) {
+    modePill.style.display = 'inline-flex';
+    modePill.textContent = dev.charging_mode;
+  } else {
+    modePill.style.display = 'none';
+  }
+
+  document.getElementById('totalW').innerHTML = `${(snap.total_power_w || 0).toFixed(2)} W <span>/ ${snap.max_power_w || 250} W max</span>`;
+  const bright = dev.brightness_pct != null ? `${dev.brightness_pct}%` : '--';
+  document.getElementById('devMeta').textContent = `Display: ${bright} · Telemetry frames: ${ble.telemetry_frames || 0} · Config frames: ${ble.config_frames || 0}`;
+
+  // Power bar
+  const bar = document.getElementById('powerBar');
+  const maxW = snap.max_power_w || 250;
+  bar.innerHTML = ALL_PORTS.map(p => {
+    const pw = snap.ports?.[p]?.power_w || 0;
+    const pct = Math.min(100, (pw / maxW) * 100);
+    return `<div class="bar-seg" style="width:${pct.toFixed(2)}%;background:${PORT_COLORS[p]}" title="${p}: ${pw.toFixed(2)} W"></div>`;
+  }).join('');
+
+  // Ports
+  for (const p of ALL_PORTS) {
+    const info = snap.ports?.[p];
+    if (!info) continue;
+    const card = document.getElementById(`card-${p}`);
+    if (!card) continue;
+    card.className = `port-card state-${info.state}`;
+
+    if (editingPort !== p) {
+      const lbl = document.getElementById(`lbl-${p}`);
+      if (info.label) {
+        lbl.textContent = info.label;
+        lbl.className = 'label-display';
+      } else {
+        lbl.textContent = '+ name';
+        lbl.className = 'label-display empty';
+      }
+    }
+
+    const pdEl = document.getElementById(`pd-${p}`);
+    if (info.pd_tier) {
+      pdEl.textContent = info.pd_tier;
+      pdEl.style.display = 'inline-flex';
+    } else {
+      pdEl.style.display = 'none';
+    }
+
+    const stEl = document.getElementById(`st-${p}`);
+    if (info.state === 'CYCLING') {
+      stEl.className = 'pill warn';
+      stEl.textContent = `CYCLING ${info.cycle.remaining_s.toFixed(0)}s`;
+    } else if (info.state === 'OUTPUT') {
+      stEl.className = 'pill ok';
+      stEl.textContent = 'OUTPUT';
+    } else if (info.state === 'DISABLED') {
+      stEl.className = 'pill err';
+      stEl.textContent = 'DISABLED';
+    } else {
+      stEl.className = 'pill';
+      stEl.textContent = 'IDLE';
+    }
+
+    const lockBtn = document.getElementById(`lock-${p}`);
+    lockBtn.className = 'lock-btn' + (info.protected ? ' locked' : '');
+    lockBtn.textContent = info.protected ? 'Locked' : 'Unlocked';
+
+    document.getElementById(`w-${p}`).textContent = `${info.power_w.toFixed(2)} W`;
+    document.getElementById(`v-${p}`).textContent = `${info.voltage_v.toFixed(3)} V`;
+    document.getElementById(`a-${p}`).textContent = `${info.current_a.toFixed(3)} A`;
+
+    const disableDangerous = !ble.connected || info.protected || info.state === 'CYCLING';
+    document.getElementById(`on-${p}`).disabled = !ble.connected;
+    document.getElementById(`off-${p}`).disabled = disableDangerous;
+    document.getElementById(`cyc3-${p}`).disabled = disableDangerous;
+    document.getElementById(`cyc7-${p}`).disabled = disableDangerous;
+    document.getElementById(`cycc-${p}`).disabled = disableDangerous;
+  }
+}
+
+function drawMainChart() {
+  const canvas = document.getElementById('mainChart');
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width === 0) return;
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const W = rect.width, H = rect.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const now = Date.now() / 1000;
+  const winSec = historyMinutes * 60;
+  const tMin = now - winSec;
+  const pts = historySamples.filter(s => s.t >= tMin);
+
+  let maxY = 25;
+  for (const s of pts) {
+    if (s.total_w > maxY) maxY = s.total_w;
+  }
+  maxY = Math.ceil((maxY * 1.15) / 10) * 10;
+
+  // Grid lines
+  ctx.strokeStyle = '#1b263b';
+  ctx.lineWidth = 1;
+  ctx.fillStyle = '#64748b';
+  ctx.font = '11px ui-monospace, monospace';
+  for (let i = 0; i <= 4; i++) {
+    const y = 10 + ((H - 26) * i) / 4;
+    ctx.beginPath(); ctx.moveTo(42, y); ctx.lineTo(W - 8, y); ctx.stroke();
+    const val = maxY * (1 - i / 4);
+    ctx.fillText(`${val.toFixed(0)}W`, 6, y + 4);
+  }
+
+  if (pts.length < 2) return;
+  const plotX = (t) => 42 + ((t - tMin) / winSec) * (W - 50);
+  const plotY = (w) => 10 + (1 - Math.min(w, maxY) / maxY) * (H - 26);
+
+  // Total curve (subtle filled)
+  ctx.beginPath();
+  pts.forEach((s, idx) => {
+    const x = plotX(s.t), y = plotY(s.total_w);
+    if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = 'rgba(229,237,248,0.55)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Per-port curves
+  for (const p of ALL_PORTS) {
+    ctx.beginPath();
+    let any = false;
+    pts.forEach((s, idx) => {
+      const w = s.ports?.[p]?.w || 0;
+      if (w > 0) any = true;
+      const x = plotX(s.t), y = plotY(w);
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    if (!any) continue;
+    ctx.strokeStyle = PORT_COLORS[p];
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  }
+}
+
+function drawSparks() {
+  const now = Date.now() / 1000;
+  const winSec = historyMinutes * 60;
+  const tMin = now - winSec;
+  const pts = historySamples.filter(s => s.t >= tMin);
+  for (const p of ALL_PORTS) {
+    const canvas = document.getElementById(`spark-${p}`);
+    if (!canvas) continue;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0) continue;
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    const W = rect.width, H = rect.height;
+    ctx.clearRect(0, 0, W, H);
+    if (pts.length < 2) continue;
+    let maxY = 5;
+    for (const s of pts) {
+      const w = s.ports?.[p]?.w || 0;
+      if (w > maxY) maxY = w;
+    }
+    maxY *= 1.15;
+    ctx.beginPath();
+    pts.forEach((s, idx) => {
+      const x = ((s.t - tMin) / winSec) * W;
+      const y = H - 4 - ((s.ports?.[p]?.w || 0) / maxY) * (H - 8);
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = PORT_COLORS[p];
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
+}
+
+function renderEvents() {
+  const list = document.getElementById('eventsList');
+  document.getElementById('eventCount').textContent = `${eventLog.length} events`;
+  const rows = [...eventLog].reverse().slice(0, 60);
+  list.innerHTML = rows.map(ev => {
+    const ts = (ev.utc || '').replace('T', ' ').replace('+00:00', 'Z');
+    return `<div class="ev-row"><span class="ev-ts">${ts}</span><span class="ev-kind">${ev.kind}</span><span>${ev.message}</span></div>`;
+  }).join('');
+}
+
+async function loadHistoryAndEvents() {
+  const [h, e] = await Promise.all([
+    apiFetch(`${unitPrefix()}/history?minutes=${historyMinutes}`),
+    apiFetch(`${unitPrefix()}/events?limit=60`),
+  ]);
+  historySamples = h.samples || [];
+  eventLog = e.events || [];
+  drawMainChart();
+  drawSparks();
+  renderEvents();
+}
+
+function startStream() {
+  if (sse) { sse.close(); sse = null; }
+  const q = authToken ? `?token=${encodeURIComponent(authToken)}` : '';
+  sse = new EventSource(`${unitPrefix()}/stream${q}`);
+  sse.addEventListener('status', (ev) => {
+    const msg = JSON.parse(ev.data);
+    const snap = msg.data;
+    renderStatus(snap);
+    if (snap?.ble?.connected && snap?.ble?.has_telemetry) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const last = historySamples[historySamples.length - 1];
+      if (!last || nowSec > last.t) {
+        const pt = { t: nowSec, total_w: snap.total_power_w, ports: {} };
+        for (const p of ALL_PORTS) {
+          pt.ports[p] = { w: snap.ports[p].power_w, v: snap.ports[p].voltage_v, a: snap.ports[p].current_a };
+        }
+        historySamples.push(pt);
+        if (historySamples.length > 2000) historySamples.shift();
+        drawMainChart();
+        drawSparks();
+      }
+    }
+  });
+  sse.addEventListener('event', (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.data) {
+      eventLog.push(msg.data);
+      if (eventLog.length > 300) eventLog.shift();
+      renderEvents();
+    }
+  });
+}
+
+async function bootstrap() {
+  const auth = await fetch('/api/auth-check', { headers: apiHeaders() }).then(r => r.json());
+  if (auth.auth_required && !auth.authenticated) {
+    document.getElementById('authModal').classList.add('open');
+    return;
+  }
+  const udata = await apiFetch('/api/units');
+  const units = udata.units || [];
+  const sel = document.getElementById('unitSelect');
+  if (units.length > 1) {
+    sel.style.display = 'inline-block';
+    sel.innerHTML = units.map(u => `<option value="${u.id}">${u.name} (${u.id})</option>`).join('');
+    currentUnit = units[0].id;
+    sel.onchange = async () => {
+      currentUnit = sel.value;
+      await loadHistoryAndEvents();
+      startStream();
+    };
+  } else if (units.length === 1) {
+    currentUnit = units[0].id;
+  }
+
+  const snap = await apiFetch(`${unitPrefix()}/status`);
+  renderStatus(snap);
+  await loadHistoryAndEvents();
+  startStream();
+}
+
+// Init DOM
+buildLegend();
+const gridC = document.getElementById('gridC');
+C_PORTS.forEach(p => gridC.appendChild(createPortCard(p)));
+const gridA = document.getElementById('gridA');
+A_PORTS.forEach(p => gridA.appendChild(createPortCard(p)));
+
+document.querySelectorAll('.win-btns button').forEach(btn => {
+  btn.onclick = async () => {
+    document.querySelectorAll('.win-btns button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    historyMinutes = parseInt(btn.dataset.min, 10);
+    await loadHistoryAndEvents();
+  };
+});
+
+document.getElementById('btnRefresh').onclick = async () => {
+  try { await apiFetch(`${unitPrefix()}/refresh`, { method: 'POST' }); toast('Config refresh sent'); }
+  catch (e) { toast(e.message, true); }
+};
+document.getElementById('btnReconnect').onclick = async () => {
+  try { await apiFetch(`${unitPrefix()}/reconnect`, { method: 'POST' }); toast('BLE reconnect scheduled'); }
+  catch (e) { toast(e.message, true); }
+};
+document.getElementById('authSaveBtn').onclick = async () => {
+  authToken = document.getElementById('authInput').value.trim();
+  localStorage.setItem('a2345_token', authToken);
+  document.getElementById('authModal').classList.remove('open');
+  bootstrap().catch(e => toast(e.message, true));
+};
+window.addEventListener('resize', () => { drawMainChart(); drawSparks(); });
+
+bootstrap().catch(e => toast(e.message, true));
+</script>
+</body>
+</html>

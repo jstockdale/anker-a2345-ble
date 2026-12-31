@@ -4,17 +4,19 @@
   <img src="docs/assets/hero.jpg" alt="Anker Prime 250W (A2345) offline Linux BLE controller and live telemetry illustration" width="100%">
 </p>
 
-Offline, unattended Linux Bluetooth LE (BlueZ) controller and `FF09`/GATT toolkit for the **Anker Prime Charger (250W, 6 Ports, GaNPrime — Model `A2345`)**.
+Offline, unattended Linux Bluetooth LE (BlueZ) daemon, live telemetry web dashboard, CLI, and `FF09`/GATT toolkit for the **Anker Prime Charger (250W, 6 Ports, GaNPrime — Model `A2345`)**.
 
-Provides affordable, deterministic, per-port hardware USB-C power cycling (**`C1`–`C4`**, up to 140W/100W PD) and real-time voltage/current/wattage telemetry on Linux—with **zero cloud, zero Wi-Fi, zero Anker account, and zero hardware modification**.
+Provides affordable, deterministic, per-port hardware USB-C power cycling (**`C1`–`C4`**, up to 140W/100W PD), real-time voltage/current/wattage telemetry, and a local web/HTTP/SSE/MQTT/Prometheus interface on Linux—with **zero cloud, zero Wi-Fi, zero Anker account, and zero hardware modification**.
 
 ---
 
 ## Key Capabilities
 - **Independent USB-C switching (`c1`–`c4`):** Cut VBUS cleanly to `0.000 V` and restore power on demand or on a timed cycle (`./a2345 cycle c3 7`), verified with **zero cross-port disturbance** on the other active ports.
-- **Live per-port telemetry:** Real-time status, voltage (`0.001 V`), current (`0.001 A`), and power (`0.01 W`) for all 6 ports (`C1`–`C4`, `A1`, `A2`) in table or `--json` output.
-- **100% offline & unattended after one-time dial press:** Uses ECDH P-256 + AES-GCM directly over local BlueZ with a persisted `.client_token`.
-- **Includes low-level `FF09`/GATT research tooling:** Differential BLE scanner (`--diff`), full GATT dumper, passive `FF09` notification decoder, and standalone protocol unit tests.
+- **Persistent BLE daemon (`a2345d`) + live telemetry webpage:** Holds a single auto-reconnecting BLE session with a stall-detecting watchdog, serves a zero-dependency dark-mode dashboard at `http://127.0.0.1:8234/` with 30-minute rolling power charts & sparklines, and reduces CLI command latency from ~2–3 s to **~60 ms**.
+- **True port switch-state decoding (`ca00` + `4303`):** Separates `ca00` (`0a00` config) from `4303` live 1 Hz telemetry so the CLI, API, and webpage cleanly distinguish **`OUTPUT`**, **`IDLE`** (enabled, unplugged), **`DISABLED`** (switched off in firmware), and **`CYCLING`**.
+- **Flexible port naming & safety lockouts:** Leave ports as bare `C1`–`C4` / `A1` / `A2`, or assign/clear friendly device names anytime—live via CLI (`./a2345 label c3 "iPhone"` / `--clear`) or inline in the Web UI—and lock critical ports (`protected=true`) so neither agents nor humans accidentally cut power to them.
+- **Continuous terminal monitoring (`./a2345 watch`):** Watch live 1 Hz hub telemetry in your terminal (full-screen redraw, scrolling `--plain`, or `--jsonl` + `--log file.jsonl`)—works via daemon SSE or standalone direct BLE.
+- **Local integrations included:** HTTP + JSON + SSE API, optional bearer token auth, Unix domain socket support, optional local **MQTT bridge** (e.g., Mosquitto), Prometheus `/metrics`, and `systemd` unit files.
 
 > **Important hardware prerequisite:** The `A2345` stops advertising BLE while bound to Wi-Fi / the Anker mobile app. To use local offline BLE control, the charger must be unbound from the Anker app / Wi-Fi (remove it in the app, or factory-reset via the dial).
 
@@ -24,11 +26,19 @@ Provides affordable, deterministic, per-port hardware USB-C power cycling (**`C1
 
 ```mermaid
 flowchart LR
-    subgraph Linux["Linux / Ubuntu Host (100% Offline)"]
-        CLI["./a2345 CLI<br/>(a2345_ctl.py)"]
-        LIB["SolixBLE + FixedPrimeCharger250w<br/>(ECDH P-256 / AES-GCM / FF09)"]
+    subgraph Clients["Local Clients & Automation"]
+        WEB["Live Telemetry Web UI<br/>(HTTP + 1 Hz SSE, air-gapped)"]
+        CLI["./a2345 CLI & watch<br/>(daemon-first, direct BLE fallback)"]
+        MQTT["Local MQTT Broker<br/>(optional bridge)"]
+        PROM["Prometheus /metrics"]
+    end
+
+    subgraph Daemon["a2345d Persistent Service (Linux / Ubuntu)"]
+        API["aiohttp HTTP/SSE API<br/>(127.0.0.1 / Unix socket / Bearer auth)"]
+        MGR["ChargerController<br/>(BLE lock, 30m ring buffer, watchdog,<br/>crash-safe cycles, state.json labels)"]
+        DEV["A2345Charger (SolixBLE)<br/>(4303 telemetry + ca00 config/switches)"]
         BLUEZ["BlueZ / D-Bus (hci0)"]
-        CLI --> LIB --> BLUEZ
+        API <--> MGR <--> DEV <--> BLUEZ
     end
 
     subgraph Charger["Anker Prime 250W (A2345)"]
@@ -38,7 +48,11 @@ flowchart LR
         ESP <--> MCU <--> PORTS
     end
 
-    BLUEZ <-- "Encrypted FF09 TLV<br/>4207 toggle / 420b keep-alive / 4303 telemetry" --> ESP
+    WEB <--> API
+    CLI <--> API
+    MQTT <--> MGR
+    PROM --> API
+    BLUEZ <-- "Encrypted FF09 TLV (ECDH P-256 / AES-GCM)<br/>4207 toggle · 420b keep-alive · 4303 telemetry · ca00 config" --> ESP
 ```
 
 ---
@@ -53,9 +67,10 @@ cd anker-a2345-ble
 
 python3 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
-```
 
-*(Alternatively, install as an editable package inside the venv with `./.venv/bin/pip install -e .` to get `a2345` and `a2345-probe` console entrypoints.)*
+# Optional: install aiomqtt only if you enable the local [mqtt] bridge
+# ./.venv/bin/pip install aiomqtt
+```
 
 ---
 
@@ -74,38 +89,80 @@ python3 -m venv .venv
    ```bash
    ./a2345 status
    ```
-5. **Press the physical dial on the `A2345` once** to approve the generated `.client_token` (`chmod 600`). Every subsequent command is completely unattended.
+5. **Press the physical dial on the `A2345` once** to approve the generated `.client_token` (`chmod 600`). Every subsequent command or daemon reconnect is completely unattended.
 
 *(Back up `.client_token` if migrating to another host, or repeat step 4 to authorize a new token.)*
 
 ---
 
-## Usage
+## Running the Persistent Service & Live Web Dashboard
+
+Start the daemon manually (binds `127.0.0.1:8234` by default using `.default_mac` + `.client_token` with zero config):
 
 ```bash
-# Inspect live V/A/W on all 6 ports before cycling anything
+./a2345d
+```
+
+Then open **http://127.0.0.1:8234/** in your browser for live per-port `V / A / W` readouts, PD voltage-tier badges, 5m/15m/30m power charts & sparklines, inline port naming & lockout toggles, guarded `ON` / `OFF` / `Cycle` buttons, and a live event audit log.
+
+### Exposing on LAN Safely
+`a2345d` **refuses to bind a non-loopback address without an `auth_token`** (unless `--allow-insecure-lan` is explicitly passed behind an authenticated reverse proxy). To serve on your LAN:
+
+```bash
+cp config.example.toml config.toml
+# Edit config.toml: set server.host = "0.0.0.0" and server.auth_token = "your-long-random-token"
+./a2345d
+```
+
+### Installing as a `systemd` Service
+Templates are included in [`deploy/a2345d.service`](deploy/a2345d.service) (system service) and [`deploy/a2345d-user.service`](deploy/a2345d-user.service) (user service):
+
+```bash
+# User service example (adjust WorkingDirectory/ExecStart paths to match your checkout)
+mkdir -p ~/.config/systemd/user
+cp deploy/a2345d-user.service ~/.config/systemd/user/a2345d.service
+systemctl --user daemon-reload
+systemctl --user enable --now a2345d
+systemctl --user status a2345d
+```
+
+---
+
+## CLI Usage (`./a2345`)
+
+`./a2345` automatically talks to the running `a2345d` daemon for ~60 ms responses, and transparently falls back to direct BLE when the daemon isn't running (or when `--direct` is passed).
+
+```bash
+# Live snapshot (human table or JSON)
 ./a2345 status
 ./a2345 status --json
 
-# Hardware power-cycle a USB-C port (OFF -> wait N seconds -> ON)
-./a2345 cycle c3 7          # turn C3 off for 7s, then back on
-./a2345 cycle c1            # turn C1 off for default 3s, then back on
+# Continuous live telemetry monitor (Ctrl+C to stop)
+./a2345 watch                          # full-screen live updating table
+./a2345 watch --plain                  # scrolling 1-line timestamped log
+./a2345 watch --jsonl --log power.jsonl # stream JSONL & save to disk
+./a2345 watch --duration 60            # monitor for 60 seconds and exit
 
-# Direct port switches
+# Hardware power-cycling & switching (accepts port ID OR device label!)
+./a2345 cycle c3 7                     # turn C3 off for 7s, then back on
 ./a2345 off c3
 ./a2345 on c3
-./a2345 set c3 off
-```
 
-### Global Options (place *before* the subcommand)
-| Flag | Default | Description |
-|---|---|---|
-| `--mac <MAC>` | Contents of `.default_mac` | Target charger BLE MAC address |
-| `--token-file <PATH>` | `./.client_token` | Persistent client auth token approved on the dial |
-| `--scan-timeout <SEC>` | `10.0` | BLE scan timeout |
-| `--telemetry-wait <SEC>` | `8.0` | Wait time for first live `4303` telemetry frame |
-| `--adapter <NAME>` | system default (`hci0`) | Specific BlueZ HCI adapter |
-| `--debug` | off | Enable `SolixBLE` protocol debug logs |
+# Dynamic port naming (switch labels anytime or revert to bare port names)
+./a2345 label c3 "iPhone"
+./a2345 cycle "iPhone" 7               # works by label or by c3!
+./a2345 label c3 --clear               # revert back to bare C3
+
+# Safety lockout (blocks off/cycle unless --force is passed)
+./a2345 protect c1 on
+./a2345 off c1                         # rejected (HTTP 423 Locked)
+./a2345 off c1 --force                 # explicit override
+./a2345 protect c1 off
+
+# Hardware countdown timer & daemon audit log
+./a2345 timer c3 600                   # auto-off in 600s (0 to cancel)
+./a2345 events --limit 30
+```
 
 ### Port Map (case-insensitive)
 | Argument | Physical Port | Max Rating | Switching Behavior |
@@ -116,59 +173,40 @@ python3 -m venv .venv
 | `c4` | USB-C4 | 100W | Independent |
 | `a1a2` | USB-A1 + USB-A2 | 22.5W each | **Paired single switch** in firmware (telemetry is still separate for `A1` and `A2`) |
 
-### JSON Output Schema (`./a2345 status --json`)
-```json
-{
-  "address": "AA:BB:CC:DD:EE:FF",
-  "available": true,
-  "ports": {
-    "C1": { "status": "PortStatus.OUTPUT", "voltage_v": 19.656, "current_a": 0.582, "power_w": 9.8 },
-    "C2": { "status": "PortStatus.OUTPUT", "voltage_v": 8.984,  "current_a": 0.141, "power_w": 0.89 },
-    "C3": { "status": "PortStatus.OUTPUT", "voltage_v": 5.16,   "current_a": 1.533, "power_w": 7.65 },
-    "C4": { "status": "PortStatus.NOT_CONNECTED", "voltage_v": 0.0, "current_a": 0.02, "power_w": 0.0 },
-    "A1": { "status": "PortStatus.OUTPUT", "voltage_v": 5.0,    "current_a": 0.218, "power_w": 1.0 },
-    "A2": { "status": "PortStatus.NOT_CONNECTED", "voltage_v": 0.0, "current_a": 0.0, "power_w": 0.0 }
-  }
-}
-```
+### HTTP / SSE / Prometheus API Endpoints
+- `GET /` — Embedded live telemetry Web UI
+- `GET /api/health` — BLE link health (`200` if fresh telemetry, `503` if disconnected/stale)
+- `GET /api/status` — Full unit & per-port JSON snapshot (`OUTPUT` / `IDLE` / `DISABLED` / `CYCLING`)
+- `GET /api/history?minutes=10` — 1 Hz rolling telemetry samples (up to 30 min)
+- `GET /api/events?limit=50` — Recent audit/event log
+- `GET /api/stream` — Server-Sent Events (SSE) stream (`status` and `event` messages)
+- `POST /api/ports/{port_or_label}/on` · `POST /api/ports/{port_or_label}/off`
+- `POST /api/ports/{port_or_label}/cycle` (`{"off_seconds": 7, "wait": false, "force": false}`)
+- `POST /api/ports/{port_or_label}/timer` (`{"seconds": 600}`)
+- `PATCH /api/ports/{port_or_label}` (`{"label": "DUT-1", "protected": false}`)
+- `POST /api/refresh` · `POST /api/reconnect`
+- `GET /metrics` — Prometheus text exposition metrics (`a2345_port_power_watts`, `a2345_port_voltage_volts`, `a2345_port_current_amps`, `a2345_port_enabled`, `a2345_total_power_watts`, `a2345_ble_connected`, `a2345_ble_rssi_dbm`)
 
-### Exit Codes
-- `0` — Success
-- `1` — Runtime / BLE / negotiation error (printed to `stderr`)
-- `2` — Invalid CLI arguments
-- `130` — Interrupted (`SIGINT`)
+*(For multi-unit configs, prefix any endpoint with `/api/units/{unit_id}/...` or pass `?unit={unit_id}`.)*
 
 ---
 
 ## Automation & Agent Notes
 
-- **Sandbox / D-Bus requirement:** Talking to BlueZ requires host system D-Bus / `AF_BLUETOOTH` access (commands must run outside network/D-Bus sandboxes).
-- **Always check `./a2345 status` first** to confirm which port powers your target DUT before cutting power.
-- **Serialize commands:** The `A2345` accepts one BLE central connection at a time—do not invoke multiple `./a2345` commands concurrently against the same charger.
+- **Sandbox / D-Bus requirement:** Talking to BlueZ directly (`a2345d` or `./a2345 --direct`) requires host system D-Bus / `AF_BLUETOOTH` access. When `a2345d` is running as a host service, agents only need local HTTP access to `127.0.0.1:8234` (or the Unix socket).
+- **Always check `./a2345 status` first** to confirm which port powers your target DUT before cutting power, and use `./a2345 protect <port> on` for any critical infrastructure port.
 - **Observed hardware timing:**
-  - Scan + BLE connect + ECDH/AES-GCM handshake + first telemetry frame: **~1.5–3.0 s**
-  - `OFF` command → VBUS `0.000 V` (`PortStatus.NOT_CONNECTED`): **~1.0 s**
-  - `ON` command → VBUS `5 V` → USB-PD load resumes: **~2.0–4.0 s**
+  - Via `a2345d`: `status` < 10 ms, port switch ~60 ms
+  - Direct BLE: scan + connect + ECDH/AES-GCM handshake ~1.5–3.0 s
+  - `OFF` → `0.000 V` (`DISABLED`): ~1.0 s · `ON` → USB-PD load recovery: ~2.0–4.0 s
 
 ---
 
 ## Protocol & Implementation Notes
 
-### Wire Architecture
 - **Discovery UUID:** `0000ff09-0000-1000-8000-00805f9b34fb` (manufacturer ID `0xffff`)
-- **GATT Service (`8C85` ZX family):**
-  - Service: `8c850001-0302-41c5-b46e-cf057c562025`
-  - Write: `8c850002-0302-41c5-b46e-cf057c562025`
-  - Notify: `8c850003-0302-41c5-b46e-cf057c562025`
-- **Framing & Crypto (`FF09` + ECDH P-256 + AES-GCM):**
-  - Frames follow `FF 09 | len_le(2) | 03 00 <channel> | opcode(2) | payload | xor(1)`.
-  - Handshake runs encrypted-outer `4001` → `4003` → `4029` → `4005` → `4021` (ECDH P-256) → `4022` (clock/TZ) → `4027` (client token auth).
-  - Live telemetry is driven by keep-alive `420b` (`a1 01 21`) → `4303` frames; port toggles use `4207` (`a1=21`, `a2=port_idx 0..4`, `a3=0|1`).
-
-### Upstream `SolixBLE` Telemetry Workaround (`FixedPrimeCharger250w`)
-In `SolixBLE 4.0.0b5`, `PrimeCharger250w._TELEMETRY_COMMANDS` is `("4303", "ca00")`. On the `A2345`, `ca00` (`0a00` config response) stores device metadata in TLV tags `a2`/`a3` and starts port blocks at `a4`, while `4303` live telemetry maps `C1`–`C4`/`A1`–`A2` to `a2`–`a7`. Treating `ca00` as telemetry shifts all reported ports by +2 slots on the first frame (triggering `Unexpected port status '68'`).
-
-`a2345_ctl.py` overrides `_TELEMETRY_COMMANDS = ("4303",)` via `FixedPrimeCharger250w` so telemetry is accurate from frame 1.
+- **GATT Service (`8C85` ZX family):** Service `8c850001-0302-41c5-b46e-cf057c562025`, Write `...0002`, Notify `...0003`
+- **Dual `4303` + `ca00` Decoding (`a2345_device.py`):** Upstream `SolixBLE 4.0.0b5` routes both `4303` and `ca00` into the same telemetry slot, which shifts ports by +2 slots on `ca00` (where ports sit at `a4`–`a9` and the 5 switch/timer blocks sit at `aa`–`ae`). `A2345Charger` dispatches them separately, giving accurate frame-1 telemetry plus true switch-enable states, brightness (`b3`), and charging mode (`b8`).
 
 ---
 
@@ -176,28 +214,22 @@ In `SolixBLE 4.0.0b5`, `PrimeCharger250w._TELEMETRY_COMMANDS` is `("4303", "ca00
 
 | File | Description |
 |---|---|
-| `a2345` | Executable CLI wrapper using local `.venv` |
-| `a2345_ctl.py` | Offline BLE controller (`status`, `on`, `off`, `set`, `cycle`) |
-| `anker_a2345_probe.py` | Low-level BLE scanner (`--diff`), GATT dumper, passive `FF09` sniffer, opcode prober |
-| `ff09_proto.py` | Standalone `FF09` binary frame/TLV codec and ECDH P-256 / AES-128-CBC helpers |
-| `test_ff09_proto.py` | Unit tests verified byte-for-byte against a real captured `A2345` `0x0207` frame |
-| `pyproject.toml` / `requirements.txt` | Python packaging & pinned dependencies |
+| `a2345` / `a2345_ctl.py` | CLI thin-client (`status`, `watch`, `on`, `off`, `cycle`, `label`, `protect`, `timer`, `events`) with direct BLE fallback |
+| `a2345d` / `a2345d.py` | Persistent BLE daemon, stall watchdog, HTTP/SSE/Prometheus server, crash-safe cycle manager |
+| `web_ui.html` | Zero-dependency, air-gapped live telemetry & port control dashboard |
+| `a2345_device.py` | `A2345Charger` dual `4303` + `ca00` decoder |
+| `a2345_config.py` | `config.toml` loader & `state.json` runtime metadata/cycle store |
+| `a2345_mqtt.py` | Optional local MQTT bridge (`aiomqtt`) |
+| `config.example.toml` | Documented example configuration |
+| `deploy/` | `systemd` system and user service unit files |
+| `anker_a2345_probe.py` / `ff09_proto.py` | Low-level BLE scanner (`--diff`), GATT dumper, and standalone `FF09` TLV/ECDH toolkit |
+| `test_ff09_proto.py` / `test_v02_daemon.py` | Unit & HTTP API integration tests |
 
 ### Running Tests
 ```bash
 ./.venv/bin/python test_ff09_proto.py
+./.venv/bin/python test_v02_daemon.py
 ```
-
----
-
-## Troubleshooting
-
-| Symptom | Likely Cause | Fix |
-|---|---|---|
-| `Device ... not found during BLE scan` | Charger is bound to Wi-Fi/Anker app, powered off, or out of range | Confirm `bluetoothctl show` shows `Powered: yes`; ensure charger is unbound from Wi-Fi/app and visible to `anker_a2345_probe.py scan` |
-| D-Bus / `Address family not supported` error | Running in a sandbox without host BlueZ/D-Bus | Run with host Bluetooth/D-Bus access |
-| `pairing_required=True` / confirmation timeout | `.client_token` missing/changed or charger factory-reset | Run `./a2345 status` and press the physical dial once within ~35 s |
-| Intermittent BLE connect failures | Concurrent BLE client or RF interference | Ensure only one `./a2345` process runs at a time and retry |
 
 ---
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Anker Prime 250W (A2345) Offline BLE Telemetry & Port Control Daemon (User Service)
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/anker-a2345-ble
+ExecStart=%h/anker-a2345-ble/.venv/bin/python %h/anker-a2345-ble/a2345d.py
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

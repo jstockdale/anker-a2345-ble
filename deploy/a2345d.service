@@ -1,0 +1,17 @@
+[Unit]
+Description=Anker Prime 250W (A2345) Offline BLE Telemetry & Port Control Daemon
+After=bluetooth.target network-online.target
+Wants=bluetooth.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/anker-a2345-ble
+ExecStart=/opt/anker-a2345-ble/.venv/bin/python /opt/anker-a2345-ble/a2345d.py
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+# Optional: set A2345_AUTH_TOKEN or configure server.auth_token in config.toml
+# Environment=A2345_AUTH_TOKEN=change-me
+
+[Install]
+WantedBy=multi-user.target

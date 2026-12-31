@@ -1,3 +1,4 @@
+aiohttp>=3.9.0
 bleak>=0.19.0
 cryptography>=41.0.0
 SolixBLE @ git+https://github.com/flip-dots/SolixBLE.git@85438515c9c9a6348061692a915d095f6945f8f7
