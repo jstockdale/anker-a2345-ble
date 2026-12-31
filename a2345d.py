@@ -80,7 +80,8 @@ class ActiveCycle:
 # (t_epoch_s, total_w, c1_w, c1_v, c1_a, c2_w, c2_v, c2_a, c3_w, c3_v, c3_a,
 #  c4_w, c4_v, c4_a, a1_w, a1_v, a1_a, a2_w, a2_v, a2_a)
 HistoryRow = tuple[Any, ...]
-HISTORY_CHECKPOINT_BUCKET_S = 15
+HISTORY_CHECKPOINT_RAW_S = 3600       # Keep full 1 Hz resolution for the most recent 60 minutes across restarts
+HISTORY_CHECKPOINT_BUCKET_S = 5       # 5-second rollups for older history (1h..24h) across restarts
 HISTORY_CHECKPOINT_INTERVAL_S = 60.0
 
 
@@ -218,11 +219,15 @@ class ChargerController:
         if self.history_file is None or not self.history:
             return
         try:
-            cutoff = int(time.time()) - self.history_seconds
-            rows = [r for r in self.history if int(r[0]) >= cutoff]
-            compact = _downsample_history_rows(rows, HISTORY_CHECKPOINT_BUCKET_S)
+            now_s = int(time.time())
+            cutoff = now_s - self.history_seconds
+            raw_cutoff = now_s - HISTORY_CHECKPOINT_RAW_S
+            older = [r for r in self.history if cutoff <= int(r[0]) < raw_cutoff]
+            recent = [r for r in self.history if int(r[0]) >= raw_cutoff]
+            compact = _downsample_history_rows(older, HISTORY_CHECKPOINT_BUCKET_S) + recent
             payload = {
                 "unit": self.unit.id,
+                "raw_recent_s": HISTORY_CHECKPOINT_RAW_S,
                 "bucket_s": HISTORY_CHECKPOINT_BUCKET_S,
                 "saved_utc": utc_now_iso(),
                 "rows": [list(r) for r in compact],

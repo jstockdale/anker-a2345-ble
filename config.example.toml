@@ -3,7 +3,7 @@
 # and listens on http://127.0.0.1:8234/.
 
 state_file = "state.json"
-history_file = "history.json"   # Periodic 15s checkpoint (0600) so 24h charts survive restarts; "" to disable
+history_file = "history.json"   # Periodic 0600 checkpoint (1s raw last 60m + 5s rollup 1h..24h); "" to disable
 
 [server]
 host = "127.0.0.1"          # Use "0.0.0.0" + auth_token to expose on LAN

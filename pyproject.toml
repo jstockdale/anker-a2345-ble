@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anker-a2345-ble"
-version = "0.2.3"
+version = "0.2.4"
 description = "Offline Linux BLE daemon, live telemetry web UI, CLI, and FF09/GATT toolkit for Anker Prime 250W (A2345)"
 readme = "README.md"
 license = "MIT"

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.4 (2026-12-31)
+
+Hybrid restart history checkpoints: full 1 Hz fidelity for the last 60 minutes + 5-second rollups across 24 hours.
+
+### Improved
+- **Hybrid `history.json` checkpoints (`a2345d.py`):** Preserves **full 1-second raw resolution for the most recent 60 minutes** (`HISTORY_CHECKPOINT_RAW_S = 3600`) and uses **5-second rollups** (`HISTORY_CHECKPOINT_BUCKET_S = 5`, upgraded from `15s`) for older history up to 24 hours — so `5m`, `15m`, `30m`, and `1h` stay completely sharp even across daemon restarts, while `3h`–`24h` retain full sub-bucket detail (~1.9 MB max on disk, mode `0600`).
+
 ## v0.2.3 (2026-12-31)
 
 24-hour telemetry history (`5m` to `24h`), server-side bucketed downsampling, restart-persistent `0600` checkpoints, and upgraded interactive Web UI charts.

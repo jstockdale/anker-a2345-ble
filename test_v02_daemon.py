@@ -527,19 +527,26 @@ def test_24h_history_downsampling_and_checkpoint_persistence() -> None:
         assert ctrl.history_seconds == 86400
 
         now = int(time.time())
-        # Populate 24h of synthetic points every 20s (4,320 rows) + 1 expired point older than 24h
+        # Populate 24h of synthetic points every 20s up to 2 min ago + 1 expired point older than 24h
         old_ports = {p: {"w": 1.0, "v": 5.0, "a": 0.2} for p in ALL_PORTS}
         ctrl.history.append(_pack_history_row(now - 90000, 6.0, old_ports))
-        for offset in range(86380, -1, -20):
+        for offset in range(86380, 120, -20):
             ts = now - offset
             c1_w = 20.0 if (offset % 120) < 60 else 40.0
             ports = {p: {"w": 0.0, "v": 0.0, "a": 0.0} for p in ALL_PORTS}
             ports["C1"] = {"w": c1_w, "v": 20.0, "a": round(c1_w / 20.0, 3)}
             ctrl.history.append(_pack_history_row(ts, c1_w, ports))
+        # Append 120 dense 1 Hz points in the most recent 2 minutes (must stay 1s raw across restart)
+        for offset in range(119, -1, -1):
+            ts = now - offset
+            w = 10.0 if (offset % 2 == 0) else 30.0
+            ports = {p: {"w": 0.0, "v": 0.0, "a": 0.0} for p in ALL_PORTS}
+            ports["C1"] = {"w": w, "v": 20.0, "a": round(w / 20.0, 3)}
+            ctrl.history.append(_pack_history_row(ts, w, ports))
 
         # 24h downsampled query stays bounded <= 720 points with bucket_s == 120
         samples_24h, bucket_24h, raw_24h = ctrl.get_history(1440, max_points=720)
-        assert raw_24h == 4320
+        assert raw_24h == 4433
         assert bucket_24h == 120
         assert 600 <= len(samples_24h) <= 725
         # Each 120s bucket averages half 20W and half 40W -> ~30W
@@ -555,9 +562,19 @@ def test_24h_history_downsampling_and_checkpoint_persistence() -> None:
         # Raw export (max_points=0) returns all points
         samples_raw, bucket_raw, _ = ctrl.get_history(60, max_points=0)
         assert bucket_raw == 1
-        assert len(samples_raw) >= 175
+        assert len(samples_raw) >= 280
 
-        # Checkpoint save writes atomic 0600 file and reloads cleanly across restart (pruning >24h rows)
+        # Also add 20 dense 1 Hz points at ~2h ago to verify >60m data rolls up into 5s buckets on checkpoint
+        old_dense_start = ((now - 7200) // 5) * 5
+        for i in range(20):
+            ts = old_dense_start + i
+            ports = {p: {"w": 0.0, "v": 0.0, "a": 0.0} for p in ALL_PORTS}
+            ports["C1"] = {"w": 25.0, "v": 20.0, "a": 1.25}
+            ctrl.history.append(_pack_history_row(ts, 25.0, ports))
+        # Keep chronological order
+        ctrl.history = type(ctrl.history)(sorted(ctrl.history, key=lambda r: int(r[0])), maxlen=ctrl.history_seconds)
+
+        # Checkpoint save writes atomic 0600 file: recent 60m stays exact 1 Hz raw, older 1h..24h rolls up to 5s
         ctrl._save_history()
         assert hist_path.exists()
         assert stat.S_IMODE(os.stat(hist_path).st_mode) == 0o600
@@ -566,6 +583,13 @@ def test_24h_history_downsampling_and_checkpoint_persistence() -> None:
         assert len(ctrl2.history) > 4000
         assert int(ctrl2.history[0][0]) >= now - 86400
         assert ctrl2.buffered_span_seconds() >= 86000
+        # Verify the last 120 1-second points survived restart with exact 1s resolution (no smoothing!)
+        tail_1s = [r for r in ctrl2.history if int(r[0]) > now - 120]
+        assert len(tail_1s) == 120
+        assert {float(r[1]) for r in tail_1s[-4:]} == {10.0, 30.0}
+        # Verify the 20 dense 1s points from 2h ago rolled up into 4 five-second buckets!
+        old_dense_reloaded = [r for r in ctrl2.history if old_dense_start <= int(r[0]) < old_dense_start + 20]
+        assert len(old_dense_reloaded) == 4
 
 
 if __name__ == "__main__":
