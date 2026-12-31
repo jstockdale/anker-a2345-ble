@@ -226,7 +226,7 @@ systemctl --user status a2345d
 
 - **Discovery UUID:** `0000ff09-0000-1000-8000-00805f9b34fb` (manufacturer ID `0xffff`)
 - **GATT Service (`8C85` ZX family):** Service `8c850001-0302-41c5-b46e-cf057c562025`, Write `...0002`, Notify `...0003`
-- **Dual `4303` + `ca00` Decoding (`a2345_device.py`):** Upstream `SolixBLE 4.0.0b5` routes both `4303` and `ca00` into the same telemetry slot, which shifts ports by +2 slots on `ca00` (where ports sit at `a4`–`a9` and the 5 switch/timer blocks sit at `aa`–`ae`). `A2345Charger` dispatches them separately, giving accurate frame-1 telemetry plus true switch-enable states, brightness (`b3`), and charging mode (`b8`).
+- **Dual `4303` + `ca00` Decoding (`a2345_device.py`):** Upstream `SolixBLE 4.0.0b5` routes both `4303` and `ca00` into the same telemetry slot, which shifts ports by +2 slots on `ca00` (where ports sit at `a4`–`a9` and the 5 switch/timer blocks sit at `aa`–`ae`). `A2345Charger` dispatches them separately, giving accurate frame-1 telemetry plus true switch-enable states, charging mode (`b1`), display brightness (`b3`), and custom caps (`b8`).
 
 ---
 

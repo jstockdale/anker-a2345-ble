@@ -83,9 +83,15 @@ def test_real_ca00_decode() -> None:
         assert cfg.channels[ch].enabled is True
         assert cfg.channels[ch].timer_duration_s == 600
     assert cfg.brightness_pct == 100
-    assert cfg.charging_mode == "AI Power Mode"
+    assert cfg.charging_mode_id == 2
+    assert cfg.charging_mode == "Port Priority Mode"
     assert cfg.custom_caps_w == {"C1": 70, "C2": 65, "C3": 45, "C4": 45, "A1A2": 24}
     assert cfg.sw_version_hex == "4408"
+
+    # Flip b1 usage_mode to 1 (AI Power) and verify decoding
+    params["b1"] = _FakeParam(bytes.fromhex("0101"))
+    _, cfg_ai = parse_ca00_parameters(params)
+    assert cfg_ai.charging_mode == "AI Power Mode"
 
     # Flip C4 switch byte (ad[1]) to 0x00 and verify DISABLED detection
     params["ad"] = _FakeParam(bytes.fromhex("0400ff0c0000ff0c000000580200000000000001"))

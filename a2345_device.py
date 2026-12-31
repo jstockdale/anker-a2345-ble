@@ -69,7 +69,6 @@ _TAGS_CA00_SWITCHES: tuple[tuple[str, str], ...] = (
 )
 
 CHARGING_MODES: dict[int, str] = {
-    0: "AI Power Mode",
     1: "AI Power Mode",
     2: "Port Priority Mode",
     3: "Dual-Laptop Mode",
@@ -211,6 +210,13 @@ def parse_ca00_parameters(parameters: Any) -> tuple[dict[str, PortMetrics], Char
         if len(raw_ver) >= 3:
             cfg.sw_version_hex = raw_ver[1:].hex()
 
+    if "b1" in parameters:
+        raw_b1 = _param_raw_bytes(parameters["b1"])
+        if len(raw_b1) >= 2:
+            mode_id = int(raw_b1[1])
+            cfg.charging_mode_id = mode_id
+            cfg.charging_mode = CHARGING_MODES.get(mode_id, f"Mode {mode_id}")
+
     if "b3" in parameters:
         raw_b3 = _param_raw_bytes(parameters["b3"])
         if len(raw_b3) >= 2:
@@ -218,10 +224,7 @@ def parse_ca00_parameters(parameters: Any) -> tuple[dict[str, PortMetrics], Char
 
     if "b8" in parameters:
         raw_b8 = _param_raw_bytes(parameters["b8"])
-        if len(raw_b8) >= 2:
-            mode_id = int(raw_b8[1])
-            cfg.charging_mode_id = mode_id
-            cfg.charging_mode = CHARGING_MODES.get(mode_id, f"Mode {mode_id}")
+        # b8 carries custom profile number (b8[1]), auto-exit switch (b8[2]), and 5 per-port custom caps
         if len(raw_b8) >= 8:
             cfg.custom_caps_w = {
                 "C1": int(raw_b8[3]),
