@@ -1,5 +1,9 @@
 # anker-a2345-ble
 
+<p align="center">
+  <img src="docs/assets/hero.jpg" alt="Anker Prime 250W (A2345) offline Linux BLE controller and live telemetry illustration" width="100%">
+</p>
+
 Offline, unattended Linux Bluetooth LE (BlueZ) controller and `FF09`/GATT toolkit for the **Anker Prime Charger (250W, 6 Ports, GaNPrime — Model `A2345`)**.
 
 Provides affordable, deterministic, per-port hardware USB-C power cycling (**`C1`–`C4`**, up to 140W/100W PD) and real-time voltage/current/wattage telemetry on Linux—with **zero cloud, zero Wi-Fi, zero Anker account, and zero hardware modification**.
@@ -13,6 +17,29 @@ Provides affordable, deterministic, per-port hardware USB-C power cycling (**`C1
 - **Includes low-level `FF09`/GATT research tooling:** Differential BLE scanner (`--diff`), full GATT dumper, passive `FF09` notification decoder, and standalone protocol unit tests.
 
 > **Important hardware prerequisite:** The `A2345` stops advertising BLE while bound to Wi-Fi / the Anker mobile app. To use local offline BLE control, the charger must be unbound from the Anker app / Wi-Fi (remove it in the app, or factory-reset via the dial).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Linux["Linux / Ubuntu Host (100% Offline)"]
+        CLI["./a2345 CLI<br/>(a2345_ctl.py)"]
+        LIB["SolixBLE + FixedPrimeCharger250w<br/>(ECDH P-256 / AES-GCM / FF09)"]
+        BLUEZ["BlueZ / D-Bus (hci0)"]
+        CLI --> LIB --> BLUEZ
+    end
+
+    subgraph Charger["Anker Prime 250W (A2345)"]
+        ESP["ESP32-C3 BLE<br/>GATT 8c850001-..."]
+        MCU["Synwit SWM34SRET6-50<br/>System & Power Controller"]
+        PORTS["4x Independent USB-C PD (C1–C4)<br/>+ Paired USB-A (A1/A2)"]
+        ESP <--> MCU <--> PORTS
+    end
+
+    BLUEZ <-- "Encrypted FF09 TLV<br/>4207 toggle / 420b keep-alive / 4303 telemetry" --> ESP
+```
 
 ---
 
