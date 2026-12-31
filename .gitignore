@@ -17,6 +17,9 @@ dist/
 config.toml
 state.json
 state.json.tmp
+history.json
+history-*.json
+history*.tmp
 .env
 
 # Local BLE captures, scans, GATT dumps, and scratch references

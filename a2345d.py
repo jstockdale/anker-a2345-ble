@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import secrets
 import signal
@@ -35,6 +36,7 @@ from a2345_config import (
     AppConfig,
     RuntimeStateStore,
     UnitConfig,
+    _write_text_0600,
     is_loopback_host,
     load_config,
     load_or_create_token,
@@ -74,6 +76,78 @@ class ActiveCycle:
     task: asyncio.Task[None]
 
 
+# Compact 20-element tuple row layout for low-RAM 24h (86,400 @ 1 Hz) history:
+# (t_epoch_s, total_w, c1_w, c1_v, c1_a, c2_w, c2_v, c2_a, c3_w, c3_v, c3_a,
+#  c4_w, c4_v, c4_a, a1_w, a1_v, a1_a, a2_w, a2_v, a2_a)
+HistoryRow = tuple[Any, ...]
+HISTORY_CHECKPOINT_BUCKET_S = 15
+HISTORY_CHECKPOINT_INTERVAL_S = 60.0
+
+
+def _pack_history_row(ts: int, total_w: float, ports: dict[str, dict[str, Any]]) -> HistoryRow:
+    vals: list[Any] = [int(ts), round(float(total_w), 2)]
+    for p in ALL_PORTS:
+        info = ports.get(p, {})
+        vals.append(round(float(info.get("power_w", info.get("w", 0.0))), 2))
+        vals.append(round(float(info.get("voltage_v", info.get("v", 0.0))), 3))
+        vals.append(round(float(info.get("current_a", info.get("a", 0.0))), 3))
+    return tuple(vals)
+
+
+def _unpack_history_row(row: HistoryRow) -> dict[str, Any]:
+    ports: dict[str, dict[str, float]] = {}
+    for idx, p in enumerate(ALL_PORTS):
+        base = 2 + idx * 3
+        ports[p] = {
+            "w": round(float(row[base]), 2),
+            "v": round(float(row[base + 1]), 3),
+            "a": round(float(row[base + 2]), 3),
+        }
+    return {
+        "t": int(row[0]),
+        "total_w": round(float(row[1]), 2),
+        "ports": ports,
+    }
+
+
+def _downsample_history_rows(rows: list[HistoryRow], bucket_s: int) -> list[HistoryRow]:
+    """Aggregate compact history rows into fixed-width time buckets using arithmetic mean."""
+    if bucket_s <= 1 or not rows:
+        return rows
+    out: list[HistoryRow] = []
+    cur_bucket: int | None = None
+    count = 0
+    last_t = 0
+    sums = [0.0] * 19  # total_w + 6 * (w, v, a)
+
+    def _flush() -> None:
+        if count <= 0:
+            return
+        inv = 1.0 / count
+        vals: list[Any] = [last_t, round(sums[0] * inv, 2)]
+        for i in range(6):
+            b = 1 + i * 3
+            vals.append(round(sums[b] * inv, 2))
+            vals.append(round(sums[b + 1] * inv, 3))
+            vals.append(round(sums[b + 2] * inv, 3))
+        out.append(tuple(vals))
+
+    for row in rows:
+        t = int(row[0])
+        bkey = (t // bucket_s) * bucket_s
+        if cur_bucket is not None and bkey != cur_bucket:
+            _flush()
+            count = 0
+            sums = [0.0] * 19
+        cur_bucket = bkey
+        last_t = t
+        count += 1
+        for k in range(19):
+            sums[k] += float(row[k + 1])
+    _flush()
+    return out
+
+
 class ChargerController:
     """Manages one A2345 charger's persistent BLE link, history ring buffer, and commands."""
 
@@ -82,13 +156,15 @@ class ChargerController:
         unit: UnitConfig,
         state: RuntimeStateStore,
         *,
-        history_seconds: int = 1800,
+        history_seconds: int = 86400,
+        history_file: Path | None = None,
         stale_after_seconds: float = 20.0,
         event_log_path: str = "",
     ) -> None:
         self.unit = unit
         self.state = state
         self.history_seconds = max(60, history_seconds)
+        self.history_file = history_file
         self.stale_after_seconds = max(5.0, stale_after_seconds)
         self.event_log_path = Path(event_log_path) if event_log_path else None
 
@@ -108,10 +184,53 @@ class ChargerController:
         self.pairing_required: bool = False
         self.reconnect_count: int = 0
 
-        self.history: deque[dict[str, Any]] = deque(maxlen=self.history_seconds)
+        self.history: deque[HistoryRow] = deque(maxlen=self.history_seconds)
+        self._last_history_save_mono: float = time.monotonic()
+        self._load_history()
         self.events: deque[dict[str, Any]] = deque(maxlen=300)
         self.active_cycles: dict[str, ActiveCycle] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    def _load_history(self) -> None:
+        if self.history_file is None or not self.history_file.exists():
+            return
+        try:
+            os.chmod(self.history_file, 0o600)
+        except OSError:
+            pass
+        try:
+            raw = json.loads(self.history_file.read_text(encoding="utf-8"))
+            rows = raw.get("rows", []) if isinstance(raw, dict) else []
+            cutoff = int(time.time()) - self.history_seconds
+            valid: list[HistoryRow] = []
+            for r in rows:
+                if isinstance(r, list) and len(r) == 20 and int(r[0]) >= cutoff:
+                    valid.append(tuple(r))
+            valid.sort(key=lambda r: int(r[0]))
+            for r in valid[-self.history_seconds :]:
+                self.history.append(r)
+            if valid:
+                _LOGGER.info("[%s] Restored %d persisted history points from %s", self.unit.id, len(valid), self.history_file)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("[%s] Could not load history checkpoint %s: %s", self.unit.id, self.history_file, exc)
+
+    def _save_history(self) -> None:
+        if self.history_file is None or not self.history:
+            return
+        try:
+            cutoff = int(time.time()) - self.history_seconds
+            rows = [r for r in self.history if int(r[0]) >= cutoff]
+            compact = _downsample_history_rows(rows, HISTORY_CHECKPOINT_BUCKET_S)
+            payload = {
+                "unit": self.unit.id,
+                "bucket_s": HISTORY_CHECKPOINT_BUCKET_S,
+                "saved_utc": utc_now_iso(),
+                "rows": [list(r) for r in compact],
+            }
+            _write_text_0600(self.history_file, json.dumps(payload, separators=(",", ":")))
+            self._last_history_save_mono = time.monotonic()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("[%s] Failed saving history checkpoint %s: %s", self.unit.id, self.history_file, exc)
 
     def start(self) -> None:
         self._worker_task = asyncio.create_task(self._ble_supervisor(), name=f"ble-{self.unit.id}")
@@ -144,6 +263,7 @@ class ChargerController:
                     await t
                 except asyncio.CancelledError:
                     pass
+        self._save_history()
         await self._disconnect_charger()
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
@@ -395,19 +515,10 @@ class ChargerController:
             await asyncio.sleep(1.0)
             snap = self.snapshot()
             if snap["ble"]["connected"] and snap["ble"]["has_telemetry"]:
-                point = {
-                    "t": int(time.time()),
-                    "total_w": snap["total_power_w"],
-                    "ports": {
-                        p: {
-                            "w": info["power_w"],
-                            "v": info["voltage_v"],
-                            "a": info["current_a"],
-                        }
-                        for p, info in snap["ports"].items()
-                    },
-                }
-                self.history.append(point)
+                row = _pack_history_row(int(time.time()), snap["total_power_w"], snap["ports"])
+                self.history.append(row)
+                if (time.monotonic() - self._last_history_save_mono) >= HISTORY_CHECKPOINT_INTERVAL_S:
+                    self._save_history()
             self._broadcast("status", snap)
 
     def telemetry_age_seconds(self) -> float | None:
@@ -725,9 +836,28 @@ class ChargerController:
             "timestamp_utc": utc_now_iso(),
         }
 
-    def get_history(self, minutes: float = 10.0) -> list[dict[str, Any]]:
-        cutoff = time.time() - max(1.0, minutes) * 60.0
-        return [pt for pt in self.history if pt["t"] >= cutoff]
+    def get_history(self, minutes: float = 10.0, *, max_points: int = 720) -> tuple[list[dict[str, Any]], int, int]:
+        """Return (samples, bucket_s, raw_count) for the requested trailing window."""
+        max_min = max(1.0, self.history_seconds / 60.0)
+        clamped_min = max(1.0, min(max_min, float(minutes)))
+        window_s = clamped_min * 60.0
+        cutoff = int(time.time() - window_s)
+        selected = [r for r in self.history if int(r[0]) >= cutoff]
+        raw_count = len(selected)
+        if not selected:
+            bucket_s = max(1, math.ceil(window_s / max_points)) if max_points > 0 else 1
+            return [], bucket_s, 0
+        if max_points > 0 and raw_count > max_points:
+            bucket_s = max(1, math.ceil(window_s / max_points))
+            selected = _downsample_history_rows(selected, bucket_s)
+        else:
+            bucket_s = 1
+        return [_unpack_history_row(r) for r in selected], bucket_s, raw_count
+
+    def buffered_span_seconds(self) -> int:
+        if len(self.history) < 2:
+            return len(self.history)
+        return max(0, int(self.history[-1][0]) - int(self.history[0][0]))
 
 
 def _is_same_origin(origin: str, host: str) -> bool:
@@ -845,8 +975,28 @@ def build_web_app(
 
     async def handle_history(request: web.Request) -> web.Response:
         ctrl = pick_controller(request)
-        minutes = float(request.query.get("minutes", "10"))
-        return web.json_response({"unit": ctrl.unit.id, "minutes": minutes, "samples": ctrl.get_history(minutes)})
+        max_min = max(1.0, ctrl.history_seconds / 60.0)
+        try:
+            minutes = max(1.0, min(max_min, float(request.query.get("minutes", "10"))))
+        except ValueError:
+            minutes = 10.0
+        try:
+            raw_mp = int(request.query.get("max_points", "720"))
+            max_points = 0 if raw_mp <= 0 else min(5000, raw_mp)
+        except ValueError:
+            max_points = 720
+        samples, bucket_s, raw_count = ctrl.get_history(minutes, max_points=max_points)
+        return web.json_response(
+            {
+                "unit": ctrl.unit.id,
+                "minutes": minutes,
+                "bucket_s": bucket_s,
+                "raw_count": raw_count,
+                "buffered_seconds": ctrl.buffered_span_seconds(),
+                "max_history_seconds": ctrl.history_seconds,
+                "samples": samples,
+            }
+        )
 
     async def handle_events(request: web.Request) -> web.Response:
         ctrl = pick_controller(request)
@@ -1097,12 +1247,20 @@ async def run_daemon(args: argparse.Namespace) -> int:
         )
         return 2
 
+    def _unit_history_path(uid: str) -> Path | None:
+        if config.history_file is None:
+            return None
+        if len(config.units) == 1 and uid == "default":
+            return config.history_file
+        return config.history_file.with_name(f"{config.history_file.stem}-{uid}{config.history_file.suffix}")
+
     state = RuntimeStateStore(config.state_file)
     controllers = {
         u.id: ChargerController(
             u,
             state,
             history_seconds=config.server.history_seconds,
+            history_file=_unit_history_path(u.id),
             stale_after_seconds=config.server.stale_after_seconds,
             event_log_path=config.server.event_log_path,
         )

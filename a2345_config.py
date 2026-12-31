@@ -24,6 +24,7 @@ from a2345_device import ALL_PORTS, PORT_TO_SWITCH_CHANNEL, SWITCH_CHANNELS
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.toml"
 DEFAULT_STATE_PATH = BASE_DIR / "state.json"
+DEFAULT_HISTORY_PATH = BASE_DIR / "history.json"
 DEFAULT_MAC_PATH = BASE_DIR / ".default_mac"
 DEFAULT_TOKEN_PATH = BASE_DIR / ".client_token"
 DEFAULT_API_TOKEN_PATH = BASE_DIR / ".api_token"
@@ -101,7 +102,7 @@ class ServerConfig:
     unix_socket: str = ""
     auth_token: str = ""
     allow_insecure_lan: bool = False
-    history_seconds: int = 1800  # 30 min @ 1 Hz
+    history_seconds: int = 86400  # 24 hours @ 1 Hz
     stale_after_seconds: float = 20.0
     event_log_path: str = ""
 
@@ -124,6 +125,7 @@ class AppConfig:
     mqtt: MqttConfig = field(default_factory=MqttConfig)
     units: list[UnitConfig] = field(default_factory=list)
     state_file: Path = DEFAULT_STATE_PATH
+    history_file: Path | None = DEFAULT_HISTORY_PATH
 
 
 def _resolve_path(raw: str, base_dir: Path) -> Path:
@@ -146,7 +148,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         unix_socket=str(srv_raw.get("unix_socket", "")),
         auth_token=str(srv_raw.get("auth_token", os.environ.get("A2345_AUTH_TOKEN", ""))),
         allow_insecure_lan=bool(srv_raw.get("allow_insecure_lan", False)),
-        history_seconds=int(srv_raw.get("history_seconds", 1800)),
+        history_seconds=int(srv_raw.get("history_seconds", 86400)),
         stale_after_seconds=float(srv_raw.get("stale_after_seconds", 20.0)),
         event_log_path=str(srv_raw.get("event_log_path", "")),
     )
@@ -164,6 +166,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     )
 
     state_file = _resolve_path(str(raw.get("state_file", DEFAULT_STATE_PATH.name)), base_dir)
+    raw_hist_file = raw.get("history_file", DEFAULT_HISTORY_PATH.name)
+    history_file = _resolve_path(str(raw_hist_file), base_dir) if str(raw_hist_file).strip() else None
 
     units: list[UnitConfig] = []
     units_raw = raw.get("units", [])
@@ -216,7 +220,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
                 )
             )
 
-    return AppConfig(server=server, mqtt=mqtt, units=units, state_file=state_file)
+    return AppConfig(server=server, mqtt=mqtt, units=units, state_file=state_file, history_file=history_file)
 
 
 class RuntimeStateStore:

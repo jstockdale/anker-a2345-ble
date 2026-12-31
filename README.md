@@ -12,7 +12,7 @@ Provides affordable, deterministic, per-port hardware USB-C power cycling (**`C1
 
 ## Key Capabilities
 - **Independent USB-C switching (`c1`–`c4`):** Cut VBUS cleanly to `0.000 V` and restore power on demand or on a timed cycle (`./a2345 cycle c3 7`), verified with **zero cross-port disturbance** on the other active ports.
-- **Persistent BLE daemon (`a2345d`) + live telemetry webpage:** Holds a single auto-reconnecting BLE session with a stall-detecting watchdog, serves a zero-dependency dark-mode dashboard at `http://127.0.0.1:8234/` with 30-minute rolling power charts & sparklines, and reduces CLI command latency from ~2–3 s to **~60 ms**.
+- **Persistent BLE daemon (`a2345d`) + live telemetry webpage:** Holds a single auto-reconnecting BLE session with a stall-detecting watchdog, serves a zero-dependency dark-mode dashboard at `http://127.0.0.1:8234/` with **5m / 15m / 30m / 1h / 3h / 6h / 12h / 24h** rolling power charts & sparklines (persisted across restarts), and reduces CLI command latency from ~2–3 s to **~60 ms**.
 - **True port switch-state decoding (`ca00` + `4303`):** Separates `ca00` (`0a00` config) from `4303` live 1 Hz telemetry so the CLI, API, and webpage cleanly distinguish **`OUTPUT`**, **`IDLE`** (enabled, unplugged), **`DISABLED`** (switched off in firmware), and **`CYCLING`**.
 - **Flexible port naming & safety lockouts:** Leave ports as bare `C1`–`C4` / `A1` / `A2`, or assign/clear friendly device names anytime—live via CLI (`./a2345 label c3 "iPhone"` / `--clear`) or inline in the Web UI—and lock critical ports (`protected=true`) so neither agents nor humans accidentally cut power to them.
 - **Continuous terminal monitoring (`./a2345 telemetry` / `./a2345 watch`):** Stream live 1 Hz hub telemetry in your terminal (full-screen redraw, scrolling `--plain` with UTC ms timestamps & frame age, or `--jsonl` + `--log file.jsonl`)—works via daemon SSE or standalone direct BLE.
@@ -36,7 +36,7 @@ flowchart LR
 
     subgraph Daemon["a2345d Persistent Service (Linux / Ubuntu)"]
         API["aiohttp HTTP/SSE API<br/>(127.0.0.1 / Unix socket / Bearer auth)"]
-        MGR["ChargerController<br/>(BLE lock, 30m ring buffer, watchdog,<br/>crash-safe cycles, state.json labels)"]
+        MGR["ChargerController<br/>(BLE lock, 24h ring buffer, watchdog,<br/>crash-safe cycles, state.json labels)"]
         DEV["A2345Charger (SolixBLE)<br/>(4303 telemetry + ca00 config/switches)"]
         BLUEZ["BlueZ / D-Bus (hci0)"]
         API <--> MGR <--> DEV <--> BLUEZ
@@ -116,7 +116,7 @@ Start the daemon manually (binds `127.0.0.1:8234` by default using `.default_mac
 ./a2345d
 ```
 
-Then open **http://127.0.0.1:8234/** in your browser (enter the token from `cat .api_token` once to unlock) for live per-port `V / A / W` readouts, PD voltage-tier badges, 5m/15m/30m power charts & sparklines, inline port naming & lockout toggles, guarded `ON` / `OFF` / `Cycle` buttons, and a live event audit log.
+Then open **http://127.0.0.1:8234/** in your browser (enter the token from `cat .api_token` once to unlock) for live per-port `V / A / W` readouts, PD voltage-tier badges, 5m–24h interactive power charts & sparklines, inline port naming & lockout toggles, guarded `ON` / `OFF` / `Cycle` buttons, and a live event audit log.
 
 ### Exposing on LAN Safely
 `a2345d` **refuses to bind a non-loopback address without an `auth_token`** (unless `--allow-insecure-lan` is explicitly passed behind an authenticated reverse proxy). To serve on your LAN:
@@ -192,7 +192,7 @@ systemctl --user status a2345d
 - `GET /` — Embedded live telemetry Web UI
 - `GET /api/health` — BLE link health (`200` if fresh telemetry, `503` if disconnected/stale)
 - `GET /api/status` — Full unit & per-port JSON snapshot (`OUTPUT` / `IDLE` / `DISABLED` / `CYCLING`)
-- `GET /api/history?minutes=10` — 1 Hz rolling telemetry samples (up to 30 min)
+- `GET /api/history?minutes=1440&max_points=720` — Rolling telemetry history (up to 24 hours @ 1 Hz in RAM, downsampled on demand; `max_points=0` for raw 1 Hz)
 - `GET /api/events?limit=50` — Recent audit/event log
 - `GET /api/stream` — Server-Sent Events (SSE) stream (`status` and `event` messages)
 - `POST /api/ports/{port_or_label}/on` · `POST /api/ports/{port_or_label}/off`

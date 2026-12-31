@@ -3,6 +3,7 @@
 # and listens on http://127.0.0.1:8234/.
 
 state_file = "state.json"
+history_file = "history.json"   # Periodic 15s checkpoint (0600) so 24h charts survive restarts; "" to disable
 
 [server]
 host = "127.0.0.1"          # Use "0.0.0.0" + auth_token to expose on LAN
@@ -10,7 +11,7 @@ port = 8234
 # unix_socket = "/run/user/1000/a2345d.sock"
 auth_token = ""             # Empty = auto-generate 0600 .api_token (or set A2345_AUTH_TOKEN)
 allow_insecure_lan = false
-history_seconds = 1800      # 30 minutes of 1 Hz in-memory history
+history_seconds = 86400     # 24 hours of 1 Hz in-memory history (downsampled on demand)
 stale_after_seconds = 20.0  # Force BLE reconnect if 4303 telemetry stalls
 # event_log_path = "events.jsonl"
 

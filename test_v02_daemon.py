@@ -6,6 +6,7 @@ import asyncio
 import os
 import stat
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,7 +35,7 @@ from a2345_device import (
     parse_4303_parameters,
     parse_ca00_parameters,
 )
-from a2345d import ChargerController, build_web_app
+from a2345d import ChargerController, _pack_history_row, build_web_app
 
 
 @dataclass
@@ -248,6 +249,15 @@ async def _test_http_api() -> None:
             assert r.status == 200
             mtxt = await r.text()
             assert 'a2345_port_power_watts{unit="bench1"' in mtxt
+
+            # 24h history API with downsampling metadata
+            r = await client.get("/api/history?minutes=1440&max_points=600", headers=hdrs)
+            assert r.status == 200
+            hdata = await r.json()
+            assert hdata["minutes"] == 1440.0
+            assert hdata["max_history_seconds"] == 86400
+            assert hdata["bucket_s"] >= 1
+            assert isinstance(hdata["samples"], list)
 
 
 def _make_fake_snap(
@@ -508,12 +518,63 @@ async def _test_restore_on_with_retry_and_daemon_shutdown_restore() -> None:
         await ctrl.stop()
 
 
+def test_24h_history_downsampling_and_checkpoint_persistence() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        state = RuntimeStateStore(Path(td) / "state.json")
+        hist_path = Path(td) / "history.json"
+        unit = UnitConfig(id="bench1", name="Bench A2345", mac="AA:BB:CC:DD:EE:FF")
+        ctrl = ChargerController(unit, state, history_seconds=86400, history_file=hist_path)
+        assert ctrl.history_seconds == 86400
+
+        now = int(time.time())
+        # Populate 24h of synthetic points every 20s (4,320 rows) + 1 expired point older than 24h
+        old_ports = {p: {"w": 1.0, "v": 5.0, "a": 0.2} for p in ALL_PORTS}
+        ctrl.history.append(_pack_history_row(now - 90000, 6.0, old_ports))
+        for offset in range(86380, -1, -20):
+            ts = now - offset
+            c1_w = 20.0 if (offset % 120) < 60 else 40.0
+            ports = {p: {"w": 0.0, "v": 0.0, "a": 0.0} for p in ALL_PORTS}
+            ports["C1"] = {"w": c1_w, "v": 20.0, "a": round(c1_w / 20.0, 3)}
+            ctrl.history.append(_pack_history_row(ts, c1_w, ports))
+
+        # 24h downsampled query stays bounded <= 720 points with bucket_s == 120
+        samples_24h, bucket_24h, raw_24h = ctrl.get_history(1440, max_points=720)
+        assert raw_24h == 4320
+        assert bucket_24h == 120
+        assert 600 <= len(samples_24h) <= 725
+        # Each 120s bucket averages half 20W and half 40W -> ~30W
+        mid = samples_24h[len(samples_24h) // 2]
+        assert 28.0 <= mid["total_w"] <= 32.0
+        assert 28.0 <= mid["ports"]["C1"]["w"] <= 32.0
+
+        # 5m raw query returns unbucketed points (bucket_s == 1)
+        samples_5m, bucket_5m, raw_5m = ctrl.get_history(5, max_points=720)
+        assert bucket_5m == 1
+        assert len(samples_5m) == raw_5m
+
+        # Raw export (max_points=0) returns all points
+        samples_raw, bucket_raw, _ = ctrl.get_history(60, max_points=0)
+        assert bucket_raw == 1
+        assert len(samples_raw) >= 175
+
+        # Checkpoint save writes atomic 0600 file and reloads cleanly across restart (pruning >24h rows)
+        ctrl._save_history()
+        assert hist_path.exists()
+        assert stat.S_IMODE(os.stat(hist_path).st_mode) == 0o600
+
+        ctrl2 = ChargerController(unit, state, history_seconds=86400, history_file=hist_path)
+        assert len(ctrl2.history) > 4000
+        assert int(ctrl2.history[0][0]) >= now - 86400
+        assert ctrl2.buffered_span_seconds() >= 86000
+
+
 if __name__ == "__main__":
     test_real_ca00_decode()
     test_4303_decode_not_confused_with_ca00()
     test_state_store_labels_protection_and_cycles()
+    test_24h_history_downsampling_and_checkpoint_persistence()
     test_cycle_verification_stale_and_neighbor_detection()
     test_cli_parser_telemetry_and_cycle_defaults()
     asyncio.run(_test_http_api())
     asyncio.run(_test_restore_on_with_retry_and_daemon_shutdown_restore())
-    print("ALL V0.2.2 SECURITY, DAEMON, CLI SAFETY & PROTOCOL TESTS PASSED")
+    print("ALL V0.2.3 24H HISTORY, SECURITY, DAEMON, CLI SAFETY & PROTOCOL TESTS PASSED")

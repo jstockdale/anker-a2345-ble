@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.2.3 (2026-12-31)
+
+24-hour telemetry history (`5m` to `24h`), server-side bucketed downsampling, restart-persistent `0600` checkpoints, and upgraded interactive Web UI charts.
+
+### Added
+- **24-hour compact history ring buffer (`a2345d.py`, `a2345_config.py`):**
+  - Increased default `server.history_seconds` from `1800` (30 min) to **`86400` (24 hours @ 1 Hz)** using compact 20-element tuple rows for low memory footprint.
+  - Added periodic 15-second atomic `0600` history checkpoints (`history.json`, saved every 60 s and on clean shutdown) so 24-hour charts survive daemon restarts and reboots.
+- **On-demand server-side downsampling (`GET /api/history`):**
+  - Supports `?minutes=` up to `1440` (24 h) and `?max_points=` (default `720`; `0` for raw 1 Hz export), returning `bucket_s`, `raw_count`, `buffered_seconds`, and `max_history_seconds` alongside `samples`.
+- **Upgraded Web UI telemetry chart (`web_ui.html`):**
+  - Expanded time windows to **`5m` · `15m` · `30m` · `1h` · `3h` · `6h` · `12h` · `24h`** (selection remembered in `localStorage`).
+  - Added local X-axis timestamp ticks (`HH:MM:SS` / `HH:MM`), vertical gridlines, resolution & buffered-span indicator, gap-aware line rendering for offline periods, interactive hover crosshair + tooltip, and live incremental SSE bucketing for long windows.
+- **Tests:** Added 24-hour downsampling, raw export, and `0600` checkpoint restart-recovery tests in `test_v02_daemon.py`.
+
 ## v0.2.2 (2026-12-30)
 
 Security hardening (localhost CSRF defense + default bearer auth), pending-cycle recovery fix, per-channel cycle locking, `b1` charging mode fix, and smarter neighbor verification (addressing full `v0.2.1` code review).
