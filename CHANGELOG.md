@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.5 (2027-01-01)
+
+Hardened BlueZ stale-link self-healing and instant clean shutdown with active SSE clients.
+
+### Hardened & Fixed
+- **Automatic BlueZ stale-device self-healing (`a2345d.py`):** Added native system D-Bus `_bluez_cleanup_device()` (`org.bluez.Device1.Disconnect` + escalating `org.bluez.Adapter1.RemoveDevice`) using `dbus-fast` (zero subprocesses, works inside `NoNewPrivileges=yes`). Automatically clears wedged BlueZ `LE.Connected=yes` / GATT cache states on BLE scan misses, disconnect timeouts, telemetry stalls, manual reconnects, and `[org.bluez.Error.Failed] Not connected` errors, recording `ble_bluez_cleanup` audit events.
+- **Instant clean shutdown with open SSE tabs (`a2345d.py`, `deploy/`):** Added `app["shutdown_ev"]` wakeup in `handle_stream()` + bounded timeouts on Bleak disconnect (`6s`) and HTTP runner cleanup (`8s`), plus `TimeoutStopSec=15` in `deploy/a2345d*.service`, so `systemctl --user restart a2345d` finishes cleanly in `< 1s` even with live browser tabs open (no more 90 s `stop-sigterm` timeout / `SIGKILL`).
+- **Tests:** Added regression tests in `test_v02_daemon.py` covering BlueZ cleanup escalation (`Disconnect` → `RemoveDevice` on repeated misses & `Not connected`) and immediate SSE EOF on shutdown.
+
 ## v0.2.4 (2026-12-31)
 
 Hybrid restart history checkpoints: full 1 Hz fidelity for the last 60 minutes + 5-second rollups across 24 hours.

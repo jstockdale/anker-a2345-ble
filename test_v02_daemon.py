@@ -259,6 +259,15 @@ async def _test_http_api() -> None:
             assert hdata["bucket_s"] >= 1
             assert isinstance(hdata["samples"], list)
 
+            # Open SSE stream must terminate cleanly and immediately on shutdown_ev
+            async with client.get("/api/stream", headers=hdrs) as sse_resp:
+                assert sse_resp.status == 200
+                first_chunk = await asyncio.wait_for(sse_resp.content.readline(), timeout=2.0)
+                assert b"event: status" in first_chunk
+                app["shutdown_ev"].set()
+                rest = await asyncio.wait_for(sse_resp.content.read(), timeout=2.0)
+                assert isinstance(rest, bytes)
+
 
 def _make_fake_snap(
     port_states: dict[str, str],
@@ -517,6 +526,57 @@ async def _test_restore_on_with_retry_and_daemon_shutdown_restore() -> None:
         assert len(errs) == 1 and "already mid-cycle" in str(errs[0])
         await ctrl.stop()
 
+    # Verify BlueZ self-heal escalation on scan misses and `[org.bluez.Error.Failed] Not connected`
+    with tempfile.TemporaryDirectory() as td:
+        import a2345d
+
+        state = RuntimeStateStore(Path(td) / "state.json")
+        unit = UnitConfig(id="bench1", name="Bench A2345", mac="AA:BB:CC:DD:EE:FF", token_file=Path(td) / ".client_token")
+        ctrl = ChargerController(unit, state)
+        cleanup_calls: list[tuple[str, bool]] = []
+
+        orig_cleanup = a2345d._bluez_cleanup_device
+        orig_sleep = a2345d.asyncio.sleep
+
+        async def _fake_cleanup(mac: str, adapter=None, *, remove: bool = False, timeout: float = 5.0):
+            cleanup_calls.append((mac, remove))
+            return {"disconnected": True, "removed": remove}
+
+        async def _fast_sleep(_s: float) -> None:
+            await orig_sleep(0)
+
+        scan_calls = 0
+
+        async def _fake_discover(timeout: float = 10.0):
+            nonlocal scan_calls
+            scan_calls += 1
+            if scan_calls <= 2:
+                return None  # 1st miss -> Disconnect; 2nd miss -> Disconnect + RemoveDevice
+            if scan_calls == 3:
+                raise RuntimeError("[org.bluez.Error.Failed] Not connected")
+            ctrl._stop.set()
+            return None
+
+        async def _fast_wait(_s: float) -> None:
+            await orig_sleep(0)
+
+        a2345d._bluez_cleanup_device = _fake_cleanup  # type: ignore[assignment]
+        a2345d.asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        ctrl._discover = _fake_discover  # type: ignore[method-assign]
+        ctrl._wait_or_reconnect = _fast_wait  # type: ignore[method-assign]
+        try:
+            await ctrl._ble_supervisor()
+            # 1st scan miss -> remove=False; 2nd scan miss -> remove=True; 3rd Not connected -> remove=True
+            assert cleanup_calls[:3] == [
+                ("AA:BB:CC:DD:EE:FF", False),
+                ("AA:BB:CC:DD:EE:FF", True),
+                ("AA:BB:CC:DD:EE:FF", True),
+            ]
+            assert any(ev["kind"] == "ble_bluez_cleanup" for ev in ctrl.events)
+        finally:
+            a2345d._bluez_cleanup_device = orig_cleanup
+            a2345d.asyncio.sleep = orig_sleep
+
 
 def test_24h_history_downsampling_and_checkpoint_persistence() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -601,4 +661,4 @@ if __name__ == "__main__":
     test_cli_parser_telemetry_and_cycle_defaults()
     asyncio.run(_test_http_api())
     asyncio.run(_test_restore_on_with_retry_and_daemon_shutdown_restore())
-    print("ALL V0.2.3 24H HISTORY, SECURITY, DAEMON, CLI SAFETY & PROTOCOL TESTS PASSED")
+    print("ALL V0.2.5 BLUEZ SELF-HEAL, SSE SHUTDOWN, 24H HISTORY, SECURITY & PROTOCOL TESTS PASSED")

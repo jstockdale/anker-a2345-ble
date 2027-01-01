@@ -85,6 +85,65 @@ HISTORY_CHECKPOINT_BUCKET_S = 5       # 5-second rollups for older history (1h..
 HISTORY_CHECKPOINT_INTERVAL_S = 60.0
 
 
+async def _bluez_cleanup_device(
+    mac: str,
+    adapter: str | None = None,
+    *,
+    remove: bool = False,
+    timeout: float = 5.0,
+) -> dict[str, bool]:
+    """Clear a wedged BlueZ device entry via system D-Bus (Disconnect + optional RemoveDevice).
+
+    Prevents permanent reconnect loops when BlueZ retains a stale LE.Connected=yes or
+    wedged GATT cache after an unexpected link drop (e.g. `[org.bluez.Error.Failed] Not connected`).
+    """
+    result = {"disconnected": False, "removed": False}
+    try:
+        from dbus_fast import BusType, Message, MessageType
+        from dbus_fast.aio import MessageBus
+    except Exception:  # noqa: BLE001
+        return result
+
+    adapter_name = (adapter or "hci0").strip() or "hci0"
+    adapter_path = f"/org/bluez/{adapter_name}"
+    dev_path = f"{adapter_path}/dev_{mac.upper().replace(':', '_')}"
+
+    bus = None
+    try:
+        bus = await asyncio.wait_for(MessageBus(bus_type=BusType.SYSTEM).connect(), timeout=timeout)
+        disc_msg = Message(
+            destination="org.bluez",
+            path=dev_path,
+            interface="org.bluez.Device1",
+            member="Disconnect",
+        )
+        reply = await asyncio.wait_for(bus.call(disc_msg), timeout=timeout)
+        if reply.message_type == MessageType.METHOD_RETURN:
+            result["disconnected"] = True
+
+        if remove:
+            rm_msg = Message(
+                destination="org.bluez",
+                path=adapter_path,
+                interface="org.bluez.Adapter1",
+                member="RemoveDevice",
+                signature="o",
+                body=[dev_path],
+            )
+            rm_reply = await asyncio.wait_for(bus.call(rm_msg), timeout=timeout)
+            if rm_reply.message_type == MessageType.METHOD_RETURN:
+                result["removed"] = True
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("BlueZ D-Bus cleanup for %s (%s) ignored error: %s", mac, dev_path, exc)
+    finally:
+        if bus is not None:
+            try:
+                bus.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+    return result
+
+
 def _pack_history_row(ts: int, total_w: float, ports: dict[str, dict[str, Any]]) -> HistoryRow:
     vals: list[Any] = [int(ts), round(float(total_w), 2)]
     for p in ALL_PORTS:
@@ -174,6 +233,7 @@ class ChargerController:
         self._channel_locks: dict[str, asyncio.Lock] = {}
         self._stop = asyncio.Event()
         self._reconnect_now = asyncio.Event()
+        self._force_bluez_cleanup: bool = False
         self._worker_task: asyncio.Task[None] | None = None
         self._sampler_task: asyncio.Task[None] | None = None
 
@@ -339,9 +399,25 @@ class ChargerController:
         self.connected_since_mono = None
         if ch is not None:
             try:
-                await ch.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
+                await asyncio.wait_for(ch.disconnect(), timeout=6.0)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("[%s] Bleak disconnect error/timeout (%s); forcing BlueZ D-Bus disconnect", self.unit.id, exc)
+                await self._cleanup_bluez(remove=False, reason="disconnect_timeout")
+
+    async def _cleanup_bluez(self, *, remove: bool, reason: str) -> dict[str, bool]:
+        res = await _bluez_cleanup_device(self.unit.mac, self.unit.adapter, remove=remove)
+        if res["disconnected"] or res["removed"]:
+            actions = "+".join(k for k, v in (("Disconnect", res["disconnected"]), ("RemoveDevice", res["removed"])) if v)
+            _LOGGER.info("[%s] BlueZ self-heal (%s) for %s: %s", self.unit.id, reason, self.unit.mac, actions)
+            self.record_event(
+                "ble_bluez_cleanup",
+                f"Cleared stale BlueZ device state ({actions}) after {reason}",
+                reason=reason,
+                **res,
+            )
+            # Brief settle so BlueZ finishes tearing down the HCI link before next scan
+            await asyncio.sleep(0.5)
+        return res
 
     async def _recover_pending_cycles(self) -> None:
         """If daemon restarted mid-cycle, turn stranded ports back ON once BLE is up."""
@@ -406,15 +482,24 @@ class ChargerController:
 
     async def _ble_supervisor(self) -> None:
         backoff = 2.0
+        consecutive_failures = 0
         while not self._stop.is_set():
             self._reconnect_now.clear()
+            need_cleanup_remove = False
+            cleanup_reason = ""
             try:
+                if self._force_bluez_cleanup:
+                    self._force_bluez_cleanup = False
+                    await self._cleanup_bluez(remove=True, reason="manual_reconnect")
                 token = load_or_create_token(self.unit.token_file)
                 _LOGGER.info("[%s] Scanning BLE for %s...", self.unit.id, self.unit.mac)
                 hit = await self._discover(timeout=10.0)
                 if hit is None:
+                    consecutive_failures += 1
                     self.last_error = f"Device {self.unit.mac} not found during BLE scan"
                     _LOGGER.warning("[%s] %s; retrying in %.0fs", self.unit.id, self.last_error, backoff)
+                    # A wedged BlueZ LE.Connected=yes link hides advertisements; clear it automatically
+                    await self._cleanup_bluez(remove=(consecutive_failures >= 2), reason="scan_miss")
                     await self._wait_or_reconnect(backoff)
                     backoff = min(30.0, backoff * 1.8)
                     continue
@@ -439,10 +524,16 @@ class ChargerController:
 
                 ok = await charger.connect(max_attempts=3)
                 if not ok:
+                    consecutive_failures += 1
                     self.pairing_required = charger.pairing_required
                     self.last_error = f"BLE connect/negotiation failed (pairing_required={charger.pairing_required})"
-                    await charger.disconnect()
+                    try:
+                        await asyncio.wait_for(charger.disconnect(), timeout=5.0)
+                    except Exception:  # noqa: BLE001
+                        pass
                     self.record_event("ble_error", self.last_error)
+                    if not charger.pairing_required:
+                        await self._cleanup_bluez(remove=(consecutive_failures >= 2), reason="connect_failed")
                     await self._wait_or_reconnect(backoff)
                     backoff = min(30.0, backoff * 1.8)
                     continue
@@ -452,6 +543,7 @@ class ChargerController:
                 self.pairing_required = False
                 self.last_error = None
                 backoff = 2.0
+                consecutive_failures = 0
                 self.reconnect_count += 1
                 self.record_event(
                     "ble_connected",
@@ -468,11 +560,14 @@ class ChargerController:
                     if not charger.connected or not charger.negotiated:
                         self.last_error = "BLE connection dropped"
                         self.record_event("ble_disconnected", self.last_error)
+                        cleanup_reason = "ble_disconnected"
                         break
                     age = self.telemetry_age_seconds()
                     if age is not None and age > self.stale_after_seconds:
                         self.last_error = f"Telemetry stalled ({age:.1f}s > {self.stale_after_seconds:.0f}s); forcing reconnect"
                         self.record_event("ble_stalled", self.last_error)
+                        cleanup_reason = "ble_stalled"
+                        need_cleanup_remove = True
                         break
                     if (
                         charger.telemetry_frames == 0
@@ -481,16 +576,24 @@ class ChargerController:
                     ):
                         self.last_error = "No telemetry received after connect; forcing reconnect"
                         self.record_event("ble_stalled", self.last_error)
+                        cleanup_reason = "no_telemetry"
+                        need_cleanup_remove = True
                         break
 
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
+                consecutive_failures += 1
                 self.last_error = str(exc)
                 _LOGGER.warning("[%s] BLE supervisor exception: %s", self.unit.id, exc)
                 self.record_event("ble_error", self.last_error)
+                cleanup_reason = "ble_exception"
+                # BlueZ `[org.bluez.Error.Failed] Not connected` means the cached device object is wedged
+                need_cleanup_remove = (consecutive_failures >= 2) or ("not connected" in str(exc).lower())
             finally:
                 await self._disconnect_charger()
+                if cleanup_reason and not self._stop.is_set():
+                    await self._cleanup_bluez(remove=need_cleanup_remove, reason=cleanup_reason)
                 self._broadcast("status", self.snapshot())
 
             if not self._stop.is_set():
@@ -565,6 +668,7 @@ class ChargerController:
 
     def trigger_reconnect(self, *, source: str = "api") -> None:
         self.record_event("ble_reconnect_requested", "Manual BLE reconnect triggered", source=source)
+        self._force_bluez_cleanup = True
         self._reconnect_now.set()
 
     async def set_port(
@@ -920,6 +1024,13 @@ def build_web_app(
     app["controllers"] = controllers
     app["config"] = config
     app["mqtt_bridge"] = mqtt_bridge
+    shutdown_ev = asyncio.Event()
+    app["shutdown_ev"] = shutdown_ev
+
+    async def _signal_sse_shutdown(_app: web.Application) -> None:
+        shutdown_ev.set()
+
+    app.on_shutdown.append(_signal_sse_shutdown)
 
     def pick_controller(request: web.Request) -> ChargerController:
         uid = request.match_info.get("unit") or request.query.get("unit")
@@ -1127,20 +1238,44 @@ def build_web_app(
         )
         await resp.prepare(request)
         q = ctrl.subscribe()
+        stop_task = asyncio.create_task(shutdown_ev.wait())
         try:
             # Send initial status immediately on connect
             init_payload = json.dumps({"type": "status", "unit": ctrl.unit.id, "data": ctrl.snapshot()})
             await resp.write(f"event: status\ndata: {init_payload}\n\n".encode("utf-8"))
-            while True:
-                try:
-                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+            while not shutdown_ev.is_set():
+                get_task = asyncio.create_task(q.get())
+                done, pending = await asyncio.wait(
+                    [get_task, stop_task],
+                    timeout=15.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if get_task in pending:
+                    get_task.cancel()
+                    try:
+                        await get_task
+                    except asyncio.CancelledError:
+                        pass
+                if stop_task in done or shutdown_ev.is_set():
+                    break
+                if get_task in done:
+                    msg = get_task.result()
                     ev_name = msg.get("type", "status")
                     await resp.write(f"event: {ev_name}\ndata: {json.dumps(msg)}\n\n".encode("utf-8"))
-                except asyncio.TimeoutError:
+                else:
                     await resp.write(b": keepalive\n\n")
+            try:
+                await resp.write_eof()
+            except Exception:  # noqa: BLE001
+                pass
         except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
             pass
         finally:
+            stop_task.cancel()
+            try:
+                await stop_task
+            except asyncio.CancelledError:
+                pass
             ctrl.unsubscribe(q)
         return resp
 
@@ -1315,10 +1450,14 @@ async def run_daemon(args: argparse.Namespace) -> int:
 
     await stop_ev.wait()
     _LOGGER.info("Shutting down a2345d...")
+    app["shutdown_ev"].set()
     await mqtt_bridge.stop()
     for ctrl in controllers.values():
         await ctrl.stop()
-    await runner.cleanup()
+    try:
+        await asyncio.wait_for(runner.cleanup(), timeout=8.0)
+    except asyncio.TimeoutError:
+        _LOGGER.warning("HTTP runner cleanup timed out after 8s; exiting cleanly")
     if sock_path is not None and sock_path.exists():
         sock_path.unlink(missing_ok=True)
     return 0
